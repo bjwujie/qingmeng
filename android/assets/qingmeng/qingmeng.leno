@@ -80,21 +80,15 @@ func qm_cover_worker(Channel ch, string path) {
 }
 
 // ===== 首次启动自动播种：曲库为空时预置几首真歌 =====
-//   口径（用户确认）：
-//     · 一共 5 首就够
-//     · 只挑 mp3（酷我 flac 通道直接 refuse，不碰）；单首体积上限 8MB
+//     · 一共 5 首
+//     · 只挑 mp3,单首体积上限 8MB
 //     · 歌名与搜索关键词完全相同 / 只差空格、标点、括号内版本信息的，一律剔掉
-//       （搜「流行」会撞上李宇春、王不醒那几首同名歌）
 //     · 关键词按"不撞热榜"的口径排，凑不够 5 首就自动换下一个候选词
-//   ★ 重点：酷我对没有免费直链的歌会回一段 11.34s 的占位 mp3（HTTP 200 / 能解码），
-//     所以落盘后必须先用 kuwo.probe_mp3 + kuwo.reject_audio 验时长，**通过才允许进曲库**。
 const int SEED_TARGET = 5
 const int SEED_MAX_BYTES = 8388608     // 单首上限 8MB
-const int SEED_PER_KW = 1              // 每个关键词最多收几首（多几个歌手，别一水儿同一人）
+const int SEED_PER_KW = 1              // 每个关键词最多收几首
 
-// 候选关键词：一律"歌手 + 歌名"——单个泛词（流行/华语…）最容易撞上同名热榜歌。
-// 顺序有讲究：先把"原唱大概率有免费直链"的放前面（实测：热榜歌的免费项多是 DJ/cover/伴奏），
-// 不够 5 首就自动换下一个。
+
 func seed_keywords(): Array[string] {
     return ["赵雷 成都", "老狼 同桌的你", "许嵩 有何不可", "徐良 客官不可以",
             "朴树 平凡之路", "汪苏泷 万有引力", "梁静茹 勇气", "陈奕迅 十年",
@@ -132,8 +126,8 @@ func seed_song_token(string keyw): string {
     return strings.trim(p[1])
 }
 
-// 播种线程：搜索 → 逐首试下 → 验时长 → 改名进曲库目录。只做网络 + 文件，不碰界面。
-//   回主线程：P（正在试哪首）/ OK（已收下一首）/ END（收工）
+
+//   回主线程：
 func qm_seed_worker(Channel ch, string musicDirPath) {
     Array[string] kws = seed_keywords()
     Array[string] picked = []
@@ -141,7 +135,7 @@ func qm_seed_worker(Channel ch, string musicDirPath) {
     int searched = 0
     int ki = 0
     while ki < kws.len() and ok < SEED_TARGET {
-        string keyw = kws[ki]          // ⚠ 别叫 kw：会遮蔽模块别名 kw（kuwo.leno）
+        string keyw = kws[ki]          
         ki = ki + 1
         string body = ""
         try { body = kw.fetch_search(keyw, 30) } catch e { body = "" }
@@ -154,7 +148,6 @@ func qm_seed_worker(Channel ch, string musicDirPath) {
         string art = strings.to_lower(seed_artist_token(keyw))
         string song = strings.to_lower(seed_song_token(keyw))
         int perKw = 0
-        // 两轮：第一轮只收"歌名里带这首歌名"的，第二轮再放开到这位歌手的其它歌
         int phase = 0
         while phase < 2 and perKw < SEED_PER_KW and ok < SEED_TARGET {
             int si = 0
