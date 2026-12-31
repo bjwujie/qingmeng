@@ -1,0 +1,596 @@
+// kuwo.leno — 酷我单音源：搜索 / 取播放地址 / 下载
+//
+// 只依赖纯 HTTP（LenoWeb / libcurl），不碰私有加密接口：
+//   搜索  https://search.kuwo.cn/r.s?all=关键词&ft=music&itemset=web_2013&client=kt&pn=0&rn=N&rformat=json&encoding=utf8
+//         （返回单引号伪 JSON，这里用状态机切出 abslist 里每条记录再取字段）
+//   地址  https://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_<rid>&br=128kmp3
+//   歌词  酷我官方 h5 歌词接口已下线（2026-12 实测返回 301），改由 lyr.leno 走 QQ 音乐补
+//
+// 线程约束：LenoWeb 的 HttpClient 每线程各自建（这里每次调用都新建并 close），
+// 可安全放在 threads.start 的后台线程里跑；主线程只通过 Channel 收结果。
+
+import strings
+import files
+import "./netx.leno" as netx
+
+export struct Song {
+    string rid = ""
+    string name = ""
+    string artist = ""
+    string album = ""
+    string duration = ""
+}
+
+func hex_val(string ch): int {
+    int c = ch.byte(0)
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    return -1
+}
+
+// 还原字面量 \uXXXX（酷有些字段是双反斜杠转义：'麋先生\\u0026宇宙人'）
+func decode_u(string s): string {
+    string out = ""
+    int n = s.len()
+    int i = 0
+    while i < n {
+        string ch = strings.slice(s, i, i)
+        bool done = false
+        if ch == "\\" {
+            // 可能有一到多个连续反斜杠（伪 JSON 层层转义），一并吃掉
+            int j = i
+            while j < n and strings.slice(s, j, j) == "\\" { j = j + 1 }
+            if j + 4 < n and strings.slice(s, j, j) == "u" {
+                int cp = 0
+                int k = 1
+                while k <= 4 {
+                    int v = hex_val(strings.slice(s, j + k, j + k))
+                    if v < 0 { cp = -1; k = 5 }
+                    else { cp = cp * 16 + v; k = k + 1 }
+                }
+                if cp >= 0 {
+                    out = out + strings.char(cp)
+                    i = j + 5
+                    done = true
+                }
+            }
+        }
+        if not done {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// 伪 JSON 里常见的 HTML 实体还原（酷我把 &nbsp; 直接塞在曲名里）
+func clean_entities(string s): string {
+    string out = s
+    out = strings.replace(out, "&nbsp;", " ")
+    out = strings.replace(out, "&#39;", "'")
+    out = strings.replace(out, "&quot;", "\"")
+    out = strings.replace(out, "&lt;", "<")
+    out = strings.replace(out, "&gt;", ">")
+    out = strings.replace(out, "&apos;", "'")
+    out = strings.replace(out, "&amp;", "&")
+    out = decode_u(out)
+    return strings.trim(out)
+}
+
+// 从一条记录（形如 {...}）里取 'KEY':'VALUE' 的 VALUE；值支持 \' 转义
+// 逐字节扫描（strings.byte / byte_slice）：旧版逐字符 strings.slice 是 O(n²)，50 条要 12s
+func field_of(string block, string key): string {
+    string needle = "'" + key + "':'"
+    int i = strings.byte_find(block, needle, 0)
+    if i < 0 { return "" }
+    int p = i + strings.byte_len(needle)
+    int n = strings.byte_len(block)
+    int vs = p
+    int ve = -1
+    while p < n {
+        int c = strings.byte(block, p)
+        if c == 92 {
+            p = p + 2                  // 反斜杠：连下一个字节一起跳过（\' 不当作结束）
+        } else if c == 39 {
+            ve = p - 1
+            break
+        } else {
+            p = p + 1
+        }
+    }
+    if ve < vs { return "" }
+    return clean_entities(unescape_field(strings.byte_slice(block, vs, ve)))
+}
+
+// 还原字段原始字节里的转义（与旧实现同口径）：\n\t\r → 空格，\u 保留给 decode_u，其余去反斜杠
+func unescape_field(string raw): string {
+    string out = ""
+    int n = raw.len()
+    int i = 0
+    while i < n {
+        string ch = strings.slice(raw, i, i)
+        if ch == "\\" {
+            i = i + 1
+            if i >= n { break }
+            string nx = strings.slice(raw, i, i)
+            if nx == "n" or nx == "t" or nx == "r" { out = out + " " }
+            else if nx == "u" { out = out + "\\u" }
+            else { out = out + nx }
+            i = i + 1
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// 切出 'abslist':[ ... ] 里的每条顶层 {...} 记录（逐字节扫描，O(n)）
+func split_records(string body): Array[string] {
+    Array[string] blocks = []
+    int a = strings.byte_find(body, "'abslist':[", 0)
+    if a < 0 { return blocks }
+    int p = a + 11
+    int n = strings.byte_len(body)
+    int depth = 0
+    bool inStr = false
+    int start = -1
+    while p < n {
+        int c = strings.byte(body, p)
+        if inStr {
+            if c == 92 { p = p + 1 }            // 反斜杠转义
+            else if c == 39 { inStr = false }   // '
+        } else {
+            if c == 39 { inStr = true }         // '
+            else if c == 123 {                  // {
+                if depth == 0 { start = p }
+                depth = depth + 1
+            } else if c == 125 {                // }
+                depth = depth - 1
+                if depth == 0 and start >= 0 {
+                    blocks.add(strings.byte_slice(body, start, p))
+                    start = -1
+                }
+            } else if c == 93 and depth == 0 {  // ]
+                break
+            }
+        }
+        p = p + 1
+    }
+    return blocks
+}
+
+func parse_record(string block): Song {
+    Song s = new Song()
+    string mr = field_of(block, "MUSICRID")
+    if mr.starts_with("MUSIC_") { s.rid = strings.slice(mr, 6, mr.len() - 1) }
+    s.name = field_of(block, "NAME")
+    string longName = field_of(block, "SONGNAME")
+    // 带版本后缀（如「花海 (DJ 阿若版)」）时以 SONGNAME 为准，避免张冠李戴
+    if longName != "" and longName != s.name { s.name = longName }
+    s.artist = field_of(block, "ARTIST")
+    s.album = field_of(block, "ALBUM")
+    s.duration = field_of(block, "DURATION")
+    return s
+}
+
+// 搜索原始响应（后台线程用：只拿网络文本，不解析）
+// page 从 0 起；实测 pn 是页号不是条数偏移（rn=50 时 pn=0/1/2 三页零重叠）
+export func fetch_search(string kw, int limit = 50, int page = 0): string {
+    if strings.trim(kw) == "" { return "" }
+    string url = "https://search.kuwo.cn/r.s?all=" + netx.url_encode(kw)
+        + "&ft=music&itemset=web_2013&client=kt&pn=" + _str(page) + "&rn=" + _str(limit)
+        + "&rformat=json&encoding=utf8"
+    string body = netx.get_text(url, "okhttp/3.10.0", "")
+    if body == "" {
+        print("[kuwo] search fail (network)")
+        return "!ERR|搜索失败，检查网络后再试"
+    }
+    print("[kuwo] search ok bytes=" + _str(body.byte_len()))
+    return body
+}
+
+// 解析搜索结果（主线程用）；空/无结果返回空数组
+export func parse_search(string body): Array[Song] {
+    Array[Song] songs = []
+    if body == "" or body.starts_with("!ERR|") { return songs }
+    Array[string] blocks = split_records(body)
+    for blocks to b {
+        Song s = parse_record(b)
+        if s.rid != "" { songs.add(s) }
+    }
+    return songs
+}
+
+// 一步到位：搜索歌曲；失败返回空数组
+export func search(string kw, int limit = 50): Array[Song] {
+    return parse_search(fetch_search(kw, limit))
+}
+
+// 响应里的总条数（'TOTAL':'3600'，酷我上限 3600）；没有则 0
+export func parse_total(string body): int {
+    if body == "" { return 0 }
+    string t = field_of(body, "TOTAL")
+    if t == "" { return 0 }
+    return _int(t)
+}
+
+// 取 mp3 直链（128k）；失败返回空串
+export func play_url(string rid): string {
+    if rid == "" { return "" }
+    string url = "https://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_"
+        + rid + "&br=128kmp3"
+    string body = netx.get_text(url, "okhttp/3.10.0", "")
+    if body == "" {
+        print("[kuwo] play_url fail (network)")
+        return ""
+    }
+    string u = strings.trim(body)
+    if not u.starts_with("http") {
+        // convert_url3 之类的 JSON 响应兜底
+        int i = strings.find(u, "http", 0, true)
+        if i >= 0 {
+            int j = strings.find(u, "\"", i, true)
+            if j < 0 { j = strings.find(u, "\n", i, true) }
+            if j < 0 { j = u.len() }
+            u = strings.slice(u, i, j - 1)
+        }
+    }
+    if not u.starts_with("http") { return "" }
+    return u
+}
+
+// 下载到本地文件，返回写入字节数；失败返回 -1
+export func download_to(string url, string savePath): int {
+    if url == "" { return -1 }
+    int n = netx.download(url, savePath, "okhttp/3.10.0")
+    if n < 50000 {                     // 太小多半是错误页
+        print("[kuwo] download fail n=" + _str(n))
+        try { files.delete(savePath) } catch e { n = n }
+        return -1
+    }
+    return n
+}
+
+// 生成安全文件名（去非法字符、限长）
+export func safe_name(string s): string {
+    string out = ""
+    int n = s.len()
+    int i = 0
+    while i < n and out.len() < 80 {
+        string ch = strings.slice(s, i, i)
+        int c = ch.byte(0)
+        if c < 32 or ch == "\\" or ch == "/" or ch == ":" or ch == "*" or ch == "?"
+            or ch == "\"" or ch == "<" or ch == ">" or ch == "|" {
+            out = out + " "
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    out = strings.trim(out)
+    while strings.has(out, "  ") { out = strings.replace(out, "  ", " ") }
+    if out == "" { out = "untitled" }
+    return out
+}
+
+// 曲目的落盘文件名：<歌名> - <歌手>.mp3
+// （与 LenoMusic 下载目录惯例及 player.leno 的 split_title/split_artist 一致）
+export func file_name_of(Song s): string {
+    string nm = safe_name(s.name)
+    string ar = safe_name(s.artist)
+    if ar == "" { return nm + ".mp3" }
+    return nm + " - " + ar + ".mp3"
+}
+
+// ==================== 占位音识别：MPEG 帧解析 ====================
+//   酷我对**没有免费直链**的歌不回 4xx，而是回一段固定的占位 mp3：
+//     HTTP 200、audio/mpeg、能解码、11.34 秒、181,521 字节
+//   ⇒ 只看"下载成功"完全判不出来（会进曲库、能放、只是不是那首歌）。
+//   这里自己解析 MPEG 帧头算**真实时长/码率**，再拿搜索结果声明的时长对比：
+//     · 真实 < 声明 70%
+//     · 或 文件字节 / 声明秒数 < 5.5KB/s（折合码率低得离谱）
+//     · 或 正好是已知占位文件（181,521 字节且不到 20 秒）
+//     · 或 帧头都解不出来 / 时长不到 20 秒
+//   任一命中 ⇒ 判占位（或坏文件），删掉换下一首。
+
+// 已知占位文件的字节数（2026-12 实测；时长 11.34s）
+const int PLACEHOLDER_BYTES = 181521
+
+export struct Mp3Probe {
+    bool ok = false       // 找到可信帧头
+    float secs = 0.0      // 真实时长（秒）
+    int bitrate = 0       // bps
+    int total = 0         // 文件总字节
+}
+
+// 越界安全的取字节（越界 = -1，调用处一律当"不可信"）
+func bat(string s, int i): int {
+    if i < 0 or i >= s.byte_len() { return -1 }
+    return strings.byte(s, i)
+}
+
+func be32(string s, int i): int {
+    int b0 = bat(s, i)
+    int b1 = bat(s, i + 1)
+    int b2 = bat(s, i + 2)
+    int b3 = bat(s, i + 3)
+    if b0 < 0 or b1 < 0 or b2 < 0 or b3 < 0 { return -1 }
+    return b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+}
+
+// 码率表（kbps，下标 = 帧头 4bit 的 bitrate index；0 = free、15 = bad）
+func br_mpeg1(): Array[int] {
+    return [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+}
+
+func br_mpeg2(): Array[int] {
+    return [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+}
+
+func sr_mpeg1(): Array[int] {
+    return [44100, 48000, 32000, 0]
+}
+
+func sr_mpeg2(): Array[int] {
+    return [22050, 24000, 16000, 0]
+}
+
+func sr_mpeg25(): Array[int] {
+    return [11025, 12000, 8000, 0]
+}
+
+struct FrameHead {
+    bool ok = false
+    int ver = 0      // 0=MPEG2.5 2=MPEG2 3=MPEG1
+    int br = 0       // bps
+    int sr = 0       // Hz
+    int len = 0      // 帧长（字节）
+    int spf = 0      // 每帧采样数
+}
+
+// 解析 p 处的 4 字节帧头；不合法 ⇒ ok=false
+//   4 字节：AAAAAAAA AAABBCCD EEEEFFGH IIJJKLMM
+//     A 同步字 / B 版本 / C 层 / D 保护 / E 码率 / F 采样率 / G padding
+func parse_head(string b, int p): FrameHead {
+    FrameHead h = new FrameHead()
+    if bat(b, p) != 255 { return h }
+    int b1 = bat(b, p + 1)
+    if b1 < 0 or (b1 & 224) != 224 { return h }
+    int verbits = (b1 >> 3) & 3
+    int layerbits = (b1 >> 1) & 3
+    if verbits == 1 or layerbits != 1 { return h }      // 只认 Layer III（mp3）
+    int b2 = bat(b, p + 2)
+    int b3 = bat(b, p + 3)
+    if b2 < 0 or b3 < 0 { return h }
+    int bri = (b2 >> 4) & 15
+    int sri = (b2 >> 2) & 3
+    if bri == 0 or bri == 15 or sri == 3 { return h }
+    int kbps = 0
+    int sr = 0
+    int spf = 1152
+    if verbits == 3 {
+        kbps = br_mpeg1()[bri]
+        sr = sr_mpeg1()[sri]
+    } else {
+        kbps = br_mpeg2()[bri]
+        spf = 576
+        if verbits == 2 { sr = sr_mpeg2()[sri] } else { sr = sr_mpeg25()[sri] }
+    }
+    if kbps <= 0 or sr <= 0 { return h }
+    int pad = (b2 >> 1) & 1
+    int flen = spf / 8 * kbps * 1000 / sr + pad
+    if flen < 24 { return h }
+    h.ok = true
+    h.ver = verbits
+    h.br = kbps * 1000
+    h.sr = sr
+    h.len = flen
+    h.spf = spf
+    return h
+}
+
+// Xing/Info 头里的帧数（VBR 才有；没有 ⇒ 0）
+func xing_frames(string win, int p, FrameHead fh): int {
+    int chan = bat(win, p + 3)
+    if chan < 0 { return 0 }
+    bool mono = ((chan >> 6) & 3) == 3
+    int side = 32
+    if fh.ver == 3 {
+        if mono { side = 17 }
+    } else {
+        if mono { side = 9 } else { side = 17 }
+    }
+    int x = p + 4 + side
+    if x + 12 > win.byte_len() { return 0 }
+    string magic = strings.byte_slice(win, x, x + 3)
+    if magic != "Xing" and magic != "Info" { return 0 }
+    int flags = be32(win, x + 4)
+    if flags < 0 or (flags & 1) == 0 { return 0 }
+    return be32(win, x + 8)
+}
+
+// ID3v2 标签总长（10 字节头 + synchsafe 长度；没有标签 ⇒ 0）
+func id3v2_skip(string h): int {
+    if h.byte_len() < 10 { return 0 }
+    if h.byte_slice(0, 2) != "ID3" { return 0 }
+    int s = 0
+    int i = 6
+    while i <= 9 {
+        int b = bat(h, i)
+        if b < 0 { return 0 }
+        s = s * 128 + (b & 127)
+        i = i + 1
+    }
+    return 10 + s
+}
+
+// 从 skip 处读一段（读不到 ⇒ 空串）
+func read_win(string path, int skip, int want): string {
+    string out = ""
+    try {
+        File f = files.open(path, "rb")
+        if skip > 0 { f.seek(skip, "set") }
+        out = f.read(want)
+        f.close()
+    } catch e {
+        out = ""
+    }
+    return out
+}
+
+// 真实时长：优先 Xing/Info 的帧数，否则按首帧码率折算（酷我 128k 都是 CBR）
+export func probe_mp3(string path): Mp3Probe {
+    Mp3Probe r = new Mp3Probe()
+    if path == "" or not files.exists(path) { return r }
+    int total = -1
+    try { total = files.size(path) } catch e { total = -1 }
+    if total <= 0 { return r }
+    int skip = id3v2_skip(read_win(path, 0, 10))
+    if skip >= total { return r }
+    string win = read_win(path, skip, 65536)
+    int n = win.byte_len()
+    if n < 32 { return r }
+    // 找第一个可信帧：后面紧跟的下一帧也要能同步，避免数据里偶发 FF Ex 误判
+    int p = 0
+    FrameHead fh = new FrameHead()
+    int found = -1
+    while p + 4 <= n {
+        if bat(win, p) == 255 {
+            FrameHead t = parse_head(win, p)
+            if t.ok {
+                int q = p + t.len
+                if q + 4 > n or parse_head(win, q).ok {
+                    fh = t
+                    found = p
+                    break
+                }
+            }
+        }
+        p = p + 1
+    }
+    if found < 0 { return r }
+    r.ok = true
+    r.bitrate = fh.br
+    r.total = total
+    int frames = xing_frames(win, found, fh)
+    if frames > 0 {
+        r.secs = _float(frames * fh.spf) / _float(fh.sr)
+        return r
+    }
+    int audio = total - skip - found
+    if audio < 0 { audio = 0 }
+    r.secs = _float(audio) * 8.0 / _float(fh.br)
+    return r
+}
+
+// 判"占位/坏文件"：true ⇒ 不允许入曲库
+//   declared = 搜索结果声明的时长（秒；0 = 认不出，此时只做绝对判据）
+//   ⚠ 参数别叫 bytes：会遮蔽内置模块 bytes
+export func reject_audio(Mp3Probe p, int n, float declared): bool {
+    if not p.ok { return true }                            // 帧头都解不出 ⇒ 坏文件
+    if n == PLACEHOLDER_BYTES and p.secs < 20.0 { return true }   // 已知占位文件
+    if p.secs < 20.0 { return true }                       // 再短的不是歌
+    if declared > 1.0 {
+        if p.secs < declared * 0.7 { return true }          // 时长明显缩水
+        if _float(n) / declared < 5500.0 { return true }    // 折合码率 < 5.5KB/s
+    }
+    return false
+}
+
+// 搜索结果里的 'DURATION':'03:45' ⇒ 秒（认不出 ⇒ 0）
+export func declared_secs(string d): float {
+    if d == "" { return 0.0 }
+    Array[string] parts = strings.split(strings.trim(d), ":")
+    if parts.len() == 1 {
+        int s = _int_or(strings.trim(parts[0]), -1)
+        if s > 0 { return _float(s) }
+        return 0.0
+    }
+    if parts.len() == 2 {
+        int m = _int_or(strings.trim(parts[0]), -1)
+        int s = _int_or(strings.trim(parts[1]), -1)
+        if m < 0 or s < 0 { return 0.0 }
+        return _float(m * 60 + s)
+    }
+    if parts.len() == 3 {
+        int h = _int_or(strings.trim(parts[0]), -1)
+        int m = _int_or(strings.trim(parts[1]), -1)
+        int s = _int_or(strings.trim(parts[2]), -1)
+        if h < 0 or m < 0 or s < 0 { return 0.0 }
+        return _float(h * 3600 + m * 60 + s)
+    }
+    return 0.0
+}
+
+// ==================== 歌名归一化（"同名歌"过滤）====================
+//   搜「流行」会撞上李宇春 / 王不醒那几首**就叫「流行」**的歌 ⇒ 结果里歌名与关键词
+//   完全相同的要剔掉。口径：只差空格 / 标点 / 括号内版本信息（(Live)、（伴奏）、
+//   【官方版】…）也算相同 ⇒ 先抹掉括号段，再只留字母数字汉字，最后比。
+
+func bracket_close(int cp): int {
+    if cp == 40 { return 41 }          // ( )
+    if cp == 91 { return 93 }          // [ ]
+    if cp == 123 { return 125 }        // { }
+    if cp == 0xFF08 { return 0xFF09 }  // （ ）
+    if cp == 0x3010 { return 0x3011 }  // 【 】
+    if cp == 0x300C { return 0x300D }  // 「 」
+    if cp == 0x300E { return 0x300F }  // 『 』
+    if cp == 0x300A { return 0x300B }  // 《 》
+    if cp == 0x3008 { return 0x3009 }  // 〈 〉
+    return 0
+}
+
+func keep_cp(int cp): bool {
+    if cp >= 48 and cp <= 57 { return true }        // 0-9
+    if cp >= 65 and cp <= 90 { return true }        // A-Z
+    if cp >= 97 and cp <= 122 { return true }       // a-z
+    if cp >= 19968 and cp <= 40959 { return true }  // CJK 统一表意文字
+    return false
+}
+
+export func norm_title(string s): string {
+    Array[int] cps = strings.to_codepoints(s)
+    string out = ""
+    int i = 0
+    while i < cps.len() {
+        int cp = cps[i]
+        int close = bracket_close(cp)
+        if close > 0 {
+            int depth = 1
+            int j = i + 1
+            while j < cps.len() and depth > 0 {
+                if cps[j] == close { depth = depth - 1 }
+                else if bracket_close(cps[j]) == close { depth = depth + 1 }
+                j = j + 1
+            }
+            i = j
+        } else {
+            if keep_cp(cp) { out = out + strings.from_codepoint(cp) }
+            i = i + 1
+        }
+    }
+    return strings.to_lower(out)
+}
+
+// 只抹标点（保留括号里的内容）：给"整首被括号包住"的歌名兜底（《流行》⇒ 流行）
+func norm_keep_inner(string s): string {
+    Array[int] cps = strings.to_codepoints(s)
+    string out = ""
+    int i = 0
+    while i < cps.len() {
+        int cp = cps[i]
+        if keep_cp(cp) { out = out + strings.from_codepoint(cp) }
+        i = i + 1
+    }
+    return strings.to_lower(out)
+}
+
+// 歌名是否"就是关键词本身"（只差空格/标点/括号版本信息）
+export func same_as_keyword(string name, string kw): bool {
+    string b = norm_title(kw)
+    if b == "" { return false }
+    if norm_title(name) == b { return true }
+    return norm_keep_inner(name) == b
+}

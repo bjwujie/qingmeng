@@ -1,0 +1,206 @@
+// cover.leno — 从音频文件里抠内嵌专辑封面（MP3 的 ID3v2 APIC / FLAC 的 PICTURE）
+//
+// 只做「读」：抠出来的图片字节落到缓存目录，给 SDL 当纹理加载；没有就返回 ""
+// （调用方用青檬图标兜底）。不解析 m4a/ogg 封面，也不联网。
+//
+// 口径照 LenoMusic 的 music_tag.leno：
+//   · 二进制一律用 byte_len / byte_slice（byte_slice 两端都**含**：slice(0, 2) = 3 字节）
+//   · ID3v2 标签总长 synchsafe（每字节 7 位）；帧长 v2.3 大端、v2.4 synchsafe
+//   · FLAC 元数据块长度 3 字节大端
+
+import dirs
+import files
+import strings
+
+func byte_at(string s, int i): int {
+    if i < 0 or i >= s.byte_len() { return 0 }
+    var b = s.byte(i)
+    if b is int { return b }
+    return 0
+}
+
+func be32(string s, int i): int {
+    return byte_at(s, i) * 16777216 + byte_at(s, i + 1) * 65536
+         + byte_at(s, i + 2) * 256 + byte_at(s, i + 3)
+}
+
+func synchsafe(string s, int i): int {
+    return byte_at(s, i) * 2097152 + byte_at(s, i + 1) * 16384
+         + byte_at(s, i + 2) * 128 + byte_at(s, i + 3)
+}
+
+// 在一段数据里找图片起点（JPEG FF D8 FF 或 PNG 89 50 4E 47 0D 0A 1A 0A），
+// 找到就从那里切到末尾 —— APIC 帧尾部就是图片数据，前面是编码/MIME/描述，跳过最省事
+func pick_image(string content): string {
+    int n = content.byte_len()
+    int i = 0
+    while i + 3 < n {
+        int b0 = byte_at(content, i)
+        if b0 == 255 and byte_at(content, i + 1) == 216 and byte_at(content, i + 2) == 255 {
+            return content.byte_slice(i, n - 1)
+        }
+        if b0 == 137 and byte_at(content, i + 1) == 80 and byte_at(content, i + 2) == 78
+            and byte_at(content, i + 3) == 71 {
+            return content.byte_slice(i, n - 1)
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+func read_mp3_cover(string path): string {
+    string out = ""
+    try {
+        File f = files.open(path, "rb")
+        string h = f.read(10)
+        if h.byte_len() < 10 or h.byte_slice(0, 2) != "ID3" {
+            f.close()
+            return ""
+        }
+        int ver = byte_at(h, 3)
+        int size = synchsafe(h, 6)
+        if size <= 0 or size > 16777216 {
+            f.close()
+            return ""
+        }
+        string body = f.read(size)
+        f.close()
+        int pos = 0
+        int guard = 0
+        while guard < 512 {
+            guard = guard + 1
+            if pos + 10 > body.byte_len() { break }
+            if byte_at(body, pos) == 0 { break }         // 到 padding 了
+            string id = body.byte_slice(pos, pos + 3)
+            int fsize = 0
+            if ver == 4 { fsize = synchsafe(body, pos + 4) }
+            else { fsize = be32(body, pos + 4) }
+            if fsize <= 0 or pos + 10 + fsize > body.byte_len() { break }
+            if id == "APIC" {
+                string content = body.byte_slice(pos + 10, pos + 10 + fsize - 1)
+                out = pick_image(content)
+                if out != "" { break }
+            }
+            pos = pos + 10 + fsize
+        }
+    } catch e {
+        out = ""
+    }
+    return out
+}
+
+func read_flac_cover(string path): string {
+    string out = ""
+    try {
+        File f = files.open(path, "rb")
+        string h = f.read(4)
+        if h.byte_len() < 4 or h.byte_slice(0, 3) != "fLaC" {
+            f.close()
+            return ""
+        }
+        bool last = false
+        int guard = 0
+        while not last and guard < 64 {
+            guard = guard + 1
+            string bh = f.read(4)
+            if bh.byte_len() < 4 { break }
+            int b0 = byte_at(bh, 0)
+            last = b0 >= 128
+            int typ = b0 - 128
+            if typ < 0 { typ = b0 }
+            int blen = byte_at(bh, 1) * 65536 + byte_at(bh, 2) * 256 + byte_at(bh, 3)
+            if blen < 0 or blen > 33554432 { break }
+            string body = f.read(blen)
+            if body.byte_len() < blen { break }
+            if typ == 6 {
+                // PICTURE：类型(4)  MIME长(4)+MIME  描述长(4)+描述  宽高深色(16)  数据长(4)+数据
+                int p = 4
+                int mlen = be32(body, p)
+                p = p + 4 + mlen
+                if p + 4 > body.byte_len() { break }
+                int dlen = be32(body, p)
+                p = p + 4 + dlen
+                p = p + 16
+                if p + 4 > body.byte_len() { break }
+                int ilen = be32(body, p)
+                p = p + 4
+                if ilen <= 0 or p + ilen > body.byte_len() { break }
+                out = body.byte_slice(p, p + ilen - 1)
+                break
+            }
+        }
+        f.close()
+    } catch e {
+        out = ""
+    }
+    return out
+}
+
+// 抠内嵌封面原始字节；没有返回 ""
+export func read_cover(string path): string {
+    if path == "" { return "" }
+    string ext = dirs.extname(path).to_lower()
+    if ext == ".mp3" { return read_mp3_cover(path) }
+    if ext == ".flac" { return read_flac_cover(path) }
+    return ""
+}
+
+func hash_str(string s): string {
+    int h = 5381
+    int n = s.byte_len()
+    int i = 0
+    while i < n {
+        h = (h * 33 + byte_at(s, i)) % 2147483647
+        i = i + 1
+    }
+    return _str(h)
+}
+
+// 取某首音频的封面图文件路径（缓存到临时目录）；没有封面返回 ""
+// 音频同目录下的同名封面图（找歌下载时抓的专辑封面 <歌名> - <歌手>.jpg）
+func side_cover(string audioPath): string {
+    int n = audioPath.len()
+    if n > 4 {
+        string ext = dirs.extname(audioPath).to_lower()
+        if ext == ".mp3" or ext == ".flac" {
+            string base = strings.slice(audioPath, 0, n - 5)
+            string jpg = base + ".jpg"
+            string png = base + ".png"
+            bool j = false
+            bool p = false
+            try { j = files.exists(jpg) } catch e { j = false }
+            if j { return jpg }
+            try { p = files.exists(png) } catch e { p = false }
+            if p { return png }
+        }
+    }
+    return ""
+}
+
+export func cover_of(string audioPath): string {
+    if audioPath == "" { return "" }
+    string side = side_cover(audioPath)
+    if side != "" { return side }
+    string key = hash_str(audioPath)
+    string jpg = dirs.join(_tmpdir(), "qmcover_" + key + ".jpg")
+    string png = dirs.join(_tmpdir(), "qmcover_" + key + ".png")
+    bool j = false
+    bool p = false
+    try { j = files.exists(jpg) } catch e { j = false }
+    if j { return jpg }
+    try { p = files.exists(png) } catch e { p = false }
+    if p { return png }
+    string data = read_cover(audioPath)
+    if data.byte_len() < 100 { return "" }
+    string dst = png
+    bool isPng = byte_at(data, 0) == 137 and byte_at(data, 1) == 80
+    if not isPng { dst = jpg }
+    try {
+        File f = files.open(dst, "wb")
+        f.write(data)
+        f.close()
+    } catch e {
+        return ""
+    }
+    return dst
+}

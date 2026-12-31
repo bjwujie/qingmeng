@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="qm_bg">#F4F8EC</color>
+    <color name="qm_green">#7CB342</color>
+    <!-- 冷启动底色：取启动页均色，系统 Splash 结束后到 SDL 首帧之间不闪白 -->
+    <color name="qm_launch_bg">#EDF4D8</color>
+
+    <!-- 保留系统状态栏（信号/电量）与导航手势条：不再用 Fullscreen 主题，
+         内容按 edge-to-edge 铺满，由应用自己按安全区留出上下内边距。
+         背景是浅色 → 状态栏/导航栏图标用深色（windowLight* = true）。 -->
+    <style name="Theme.QingMeng" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/qm_launch_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 自适应图标底：从青檬图标边缘取色（图标本身已带渐变，兜底纯色只在极端裁切下露出） -->
+    <color name="ic_launcher_background">#A9D957</color>
+</resources>

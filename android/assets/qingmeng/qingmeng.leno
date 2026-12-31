@@ -1,0 +1,3769 @@
+// qingmeng.leno — 青檬：极简本地播放器（最小闭环：扫描本地目录 → 播一首 → 显示歌词）
+//
+// 派生自群友的 LenoMusic（Apache-2.0），只复用逻辑层 player.leno / parsing.leno；
+// 界面全部另写，不搬桌面托盘、右键菜单、浮层与窗口管理。
+//
+// 页面（整页切换、零浮层、零手势）：
+//   播放(主页) / 曲库 / 歌词 / 找歌（酷我单音源：搜索 → 下载 → 自动进曲库并播放）
+//   · 播放页点封面 → 歌词页
+//   · 底部三入口：曲库 · 循环 · 找歌
+//   · ESC / 关闭 = 退出
+
+import dirs
+import files
+import ffi
+import maths
+import strings
+import threads
+import times
+import SDL3
+import "./player.leno" as pl
+import "./kuwo.leno" as kw
+import "./lyr.leno" as lyr
+import "./cover.leno" as cov
+import "./tags.leno" as tags
+use pl.Player
+use SDL3.(Event, Renderer, Label, Button, Canvas, ListBox, VBox, HBox, Window, WindowFlag, Scancode, Font, Edit, Theme)
+
+// ===== 后台线程入口（只做网络 / 落盘，不碰 SDL 与界面状态）=====
+// 线程规则：入口参数由 VM 直接传入（不支持默认参数）；跨线程只回传 string 最稳。
+// 找歌线程：回传 "<req>|<body>"，req 用于丢弃已停止/被顶掉的过期结果
+func qm_find_worker(Channel ch, string key, string pageStr, string reqStr) {
+    string body = ""
+    try { body = kw.fetch_search(key, 50, _int(pageStr)) } catch e {
+        print("[qm] find worker exc: " + _str(e))
+        body = ""
+    }
+    ch.send(reqStr + "|" + body)
+}
+
+// 下载一首歌 + 尽量补同名歌词；回传 "OK|<音频字节>|<歌词字节>" 或 "ERR|<原因>"
+func qm_dl_worker(Channel ch, string rid, string path, string keyword) {
+    string u = ""
+    try { u = kw.play_url(rid) } catch e { u = "" }
+    if u == "" { ch.send("ERR|取不到下载地址"); return }
+    int n = 0
+    try { n = kw.download_to(u, path) } catch e { n = -1 }
+    if n <= 0 { ch.send("ERR|下载失败"); return }
+    int l = -1
+    try { l = lyr.save_lrc_for(path, keyword) } catch e { l = -1 }
+    int c = -1
+    try { c = lyr.save_cover_for(path, keyword) } catch e { c = -1 }
+    ch.send("OK|" + _str(n) + "|" + _str(l) + "|" + _str(c))
+}
+
+// 批量给缺歌词的本地曲目补歌词；入参用 "path\tkeyword\n..." 打包（跨线程只传 string 最稳）
+func qm_lyrics_worker(Channel ch, string jobs) {
+    int n = 0
+    Array[string] lines = strings.split(jobs, "\n")
+    int i = 0
+    while i < lines.len() {
+        Array[string] pair = strings.split(lines[i], "\t")
+        if pair.len() >= 2 {
+            if not files.exists(pl.strip_ext(pair[0]) + ".lrc") {
+                int r = -1
+                try { r = lyr.save_lrc_for(pair[0], pair[1]) } catch e { r = -1 }
+                if r > 0 { n = n + 1 }
+            }
+        }
+        i = i + 1
+    }
+    ch.send("OK|" + _str(n))
+}
+
+// ★ 第 3 批：封面抽取线程 —— 抠内嵌封面要读几十 KB 再落盘，放主线程会让切歌卡一下
+//   回传 "<路径>\n<封面图路径>"（封面没有 ⇒ 后半段为空串 ✓ 界面继续显示占位图标）
+func qm_cover_worker(Channel ch, string path) {
+    string c = ""
+    try { c = cov.cover_of(path) } catch e { c = "" }
+    ch.send(path + "\n" + c)
+}
+
+// ===== 首次启动自动播种：曲库为空时预置几首真歌 =====
+//   口径（用户确认）：
+//     · 一共 5 首就够
+//     · 只挑 mp3（酷我 flac 通道直接 refuse，不碰）；单首体积上限 8MB
+//     · 歌名与搜索关键词完全相同 / 只差空格、标点、括号内版本信息的，一律剔掉
+//       （搜「流行」会撞上李宇春、王不醒那几首同名歌）
+//     · 关键词按"不撞热榜"的口径排，凑不够 5 首就自动换下一个候选词
+//   ★ 重点：酷我对没有免费直链的歌会回一段 11.34s 的占位 mp3（HTTP 200 / 能解码），
+//     所以落盘后必须先用 kuwo.probe_mp3 + kuwo.reject_audio 验时长，**通过才允许进曲库**。
+const int SEED_TARGET = 5
+const int SEED_MAX_BYTES = 8388608     // 单首上限 8MB
+const int SEED_PER_KW = 1              // 每个关键词最多收几首（多几个歌手，别一水儿同一人）
+
+// 候选关键词：一律"歌手 + 歌名"——单个泛词（流行/华语…）最容易撞上同名热榜歌。
+// 顺序有讲究：先把"原唱大概率有免费直链"的放前面（实测：热榜歌的免费项多是 DJ/cover/伴奏），
+// 不够 5 首就自动换下一个。
+func seed_keywords(): Array[string] {
+    return ["赵雷 成都", "老狼 同桌的你", "许嵩 有何不可", "徐良 客官不可以",
+            "朴树 平凡之路", "汪苏泷 万有引力", "梁静茹 勇气", "陈奕迅 十年",
+            "周杰伦 稻香", "林俊杰 江南"]
+}
+
+// 不是"这首歌"的版本：伴奏 / KTV / 纯音乐 / 铃声 / 片段 / DJ / cover / remix…
+func seed_bad_markers(): Array[string] {
+    return ["伴奏", "ktv", "纯音乐", "片段", "铃声", "朗读", "教学", "dj", "remix",
+            "cover", "翻自", "翻唱", "说唱版", "钢琴版", "助眠", "冥想", "疗愈", "抖音",
+            "花絮", "消音", "加速版", "短版", "bpm", "串烧"]
+}
+
+func seed_bad_name(string low): bool {
+    Array[string] no = seed_bad_markers()
+    int i = 0
+    while i < no.len() {
+        if strings.has(low, no[i]) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// 关键词 = "<歌手> <歌名>" ⇒ 取歌手段（只收这位歌手的版本，避免搜出完全无关的歌）
+func seed_artist_token(string keyw): string {
+    Array[string] p = strings.split(keyw, " ")
+    if p.len() < 2 { return "" }
+    return strings.trim(p[0])
+}
+
+// 关键词 ⇒ 歌名段（优先挑"就是这首歌"的版本）
+func seed_song_token(string keyw): string {
+    Array[string] p = strings.split(keyw, " ")
+    if p.len() < 2 { return "" }
+    return strings.trim(p[1])
+}
+
+// 播种线程：搜索 → 逐首试下 → 验时长 → 改名进曲库目录。只做网络 + 文件，不碰界面。
+//   回主线程：P（正在试哪首）/ OK（已收下一首）/ END（收工）
+func qm_seed_worker(Channel ch, string musicDirPath) {
+    Array[string] kws = seed_keywords()
+    Array[string] picked = []
+    int ok = 0
+    int searched = 0
+    int ki = 0
+    while ki < kws.len() and ok < SEED_TARGET {
+        string keyw = kws[ki]          // ⚠ 别叫 kw：会遮蔽模块别名 kw（kuwo.leno）
+        ki = ki + 1
+        string body = ""
+        try { body = kw.fetch_search(keyw, 30) } catch e { body = "" }
+        if body == "" or body.starts_with("!ERR|") {
+            print("[seed] search fail: " + keyw)
+            continue
+        }
+        searched = searched + 1
+        Array[kw.Song] songs = kw.parse_search(body)
+        string art = strings.to_lower(seed_artist_token(keyw))
+        string song = strings.to_lower(seed_song_token(keyw))
+        int perKw = 0
+        // 两轮：第一轮只收"歌名里带这首歌名"的，第二轮再放开到这位歌手的其它歌
+        int phase = 0
+        while phase < 2 and perKw < SEED_PER_KW and ok < SEED_TARGET {
+            int si = 0
+            while si < songs.len() and perKw < SEED_PER_KW and ok < SEED_TARGET {
+                kw.Song s = songs[si] as kw.Song
+                si = si + 1
+                string lowName = strings.to_lower(s.name)
+                string lowArt = strings.to_lower(s.artist)
+                if kw.same_as_keyword(s.name, keyw) { continue }      // 就是关键词本身
+                if art != "" and not strings.has(lowArt, art) { continue }  // 不是这位歌手
+                if seed_bad_name(lowName) { continue }                // 伴奏/DJ/cover…
+                if phase == 0 and (song == "" or not strings.has(lowName, song)) { continue }
+                float declared = kw.declared_secs(s.duration)         // 声明时长（秒）
+                if declared < 60.0 { continue }                       // 试听片段 / 脏数据
+                string fname = kw.file_name_of(s)
+                string dst = dirs.join(musicDirPath, fname)
+                if files.exists(dst) { continue }
+                if idx_in(picked, kw.norm_title(s.name)) >= 0 { continue }
+                ch.send("P\t" + _str(ok + 1) + "\t" + s.name + "\t" + s.artist)
+                string tmp = dirs.join(musicDirPath, "@seed_" + _str(ok + 1) + ".tmp")
+                string u = ""
+                try { u = kw.play_url(s.rid) } catch e { u = "" }
+                if u == "" {
+                    print("[seed] no url: " + s.name)
+                    continue
+                }
+                int n = 0
+                try { n = kw.download_to(u, tmp) } catch e { n = -1 }
+                if n <= 0 {
+                    print("[seed] dl fail: " + s.name)
+                    try { files.delete(tmp) } catch e { n = n }
+                    continue
+                }
+                if n > SEED_MAX_BYTES {
+                    print("[seed] too big " + _str(n) + ": " + s.name)
+                    try { files.delete(tmp) } catch e { n = n }
+                    continue
+                }
+                kw.Mp3Probe pr = kw.probe_mp3(tmp)
+                if kw.reject_audio(pr, n, declared) {                 // 占位音 / 坏文件
+                    print("[seed] reject " + s.name + " real=" + _str(pr.secs)
+                          + " declared=" + _str(declared) + " bytes=" + _str(n))
+                    try { files.delete(tmp) } catch e { n = n }
+                    continue
+                }
+                bool moved = false
+                try { moved = dirs.rename(tmp, dst) } catch e { moved = false }
+                if not moved {
+                    try { files.delete(tmp) } catch e { n = n }
+                    continue
+                }
+                picked.add(kw.norm_title(s.name))
+                ok = ok + 1
+                perKw = perKw + 1
+                print("[seed] ok " + s.name + " / " + s.artist + " real=" + _str(pr.secs) + "s bytes=" + _str(n))
+                ch.send("OK\t" + fname + "\t" + s.name + "\t" + _str(pr.secs))
+            }
+            phase = phase + 1
+        }
+    }
+    ch.send("END\t" + _str(ok) + "\t" + _str(searched))
+}
+
+// ===== 小工具：数组里找字符串（找不到 -1）=====
+const int LIB_ROWS = 8           // 曲库 / 歌单列表每页行数（与播放列表页一致）
+const int RECENT_MAX = 100       // 最近播放最多留多少条
+// 存储自动清理口径
+const int TRASH_MAX_BYTES = 209715200   // 回收站最多 200MB
+const int TRASH_MAX_AGE = 604800        // 回收站只留最近 7 天
+const int TEMP_MAX_AGE = 3600           // 下载临时/半截文件留 1 小时
+const int COVER_MAX_AGE = 604800        // 封面缓存留 7 天
+
+func idx_in(Array[string] arr, string v): int {
+    int i = 0
+    while i < arr.len() {
+        if arr[i] == v { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// ===== 青檬色系（青柠绿主色 + 中性底/字）=====
+//   主色 #7CB342 / 浅底 #F5F8F0 / 封面浅青 #E4F1D3 / 文字 #263021 / 次文字 #7A8870
+
+func fmt_time(float s): string {
+    if s < 0.0 { s = 0.0 }
+    int t = _int(s)
+    int mm = t / 60
+    int ss = t - mm * 60
+    string a = _str(mm)
+    string b = _str(ss)
+    if ss < 10 { b = "0" + b }
+    return a + ":" + b
+}
+
+// ===== 矢量图标（Canvas 内联绘制，不依赖图标字体 / 位图）=====
+//   颜色由调用方给；坐标以 (cx, cy) 为图标中心，尺寸按 24px 网格设计
+
+// 填充三角形（Color 拆成 0~255 分量喂给 Renderer.fillTri）
+func ic_tri(Renderer r, float x0, float y0, float x1, float y1, float x2, float y2, int c) {
+    int cr = (c >> 16) & 0xFF
+    int cg = (c >> 8) & 0xFF
+    int cb = c & 0xFF
+    int ca = (c >> 24) & 0xFF
+    if ca == 0 { ca = 255 }
+    r.fillTri(x0, y0, x1, y1, x2, y2, cr, cg, cb, ca)
+}
+
+// 粗线段（圆头）：两侧偏移半宽成两个三角形拼成矩形，两端补圆帽
+func ic_bar(Renderer r, float x1, float y1, float x2, float y2, float w, int c) {
+    float dx = x2 - x1
+    float dy = y2 - y1
+    float l = maths.sqrt(dx * dx + dy * dy)
+    if l < 0.001 { return }
+    float nx = -dy / l * (w * 0.5)
+    float ny = dx / l * (w * 0.5)
+    ic_tri(r, x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, c)
+    ic_tri(r, x1 + nx, y1 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, c)
+    r.setColor(c)
+    r.fillCircle(x1, y1, w * 0.5)
+    r.fillCircle(x2, y2, w * 0.5)
+}
+
+// 箭头头部：尖端 (tx,ty)，朝 (dx,dy) 方向
+func ic_arrow(Renderer r, float tx, float ty, float dx, float dy, float size, int c) {
+    float l = maths.sqrt(dx * dx + dy * dy)
+    if l < 0.001 { return }
+    float ux = dx / l
+    float uy = dy / l
+    float bx = tx - ux * size
+    float by = ty - uy * size
+    float hw = size * 0.62
+    ic_tri(r, tx, ty, bx - uy * hw, by + ux * hw, bx + uy * hw, by - ux * hw, c)
+}
+
+// 设置入口：三条滑杆 + 青柠圆钮
+func icon_sliders(Renderer r, float cx, float cy, int c, int knob, int bg) {
+    float lw = 2.4
+    r.setColor(c)
+    r.fillRoundedRect(cx - 11.0, cy - 8.2, 22.0, lw, lw * 0.5)
+    r.fillRoundedRect(cx - 11.0, cy - 1.2, 22.0, lw, lw * 0.5)
+    r.fillRoundedRect(cx - 11.0, cy + 5.8, 22.0, lw, lw * 0.5)
+    // 圆钮外圈先用底色挖空，再叠彩色圆钮
+    r.setColor(bg)
+    r.fillCircle(cx - 4.5, cy - 7.0, 4.6)
+    r.fillCircle(cx + 5.0, cy, 4.6)
+    r.fillCircle(cx - 1.5, cy + 7.0, 4.6)
+    r.setColor(knob)
+    r.fillCircle(cx - 4.5, cy - 7.0, 2.9)
+    r.fillCircle(cx + 5.0, cy, 2.9)
+    r.fillCircle(cx - 1.5, cy + 7.0, 2.9)
+}
+
+// 搜索入口：放大镜（圆环 = 实心圆挖底 + 斜柄）
+func icon_search(Renderer r, float cx, float cy, int c, int bg) {
+    r.setColor(c)
+    r.fillCircle(cx - 2.0, cy - 2.0, 8.6)
+    r.setColor(bg)
+    r.fillCircle(cx - 2.0, cy - 2.0, 5.9)
+    ic_bar(r, cx + 3.4, cy + 3.4, cx + 8.6, cy + 8.6, 2.6, c)
+}
+
+// 上一曲：竖条 + 朝左三角
+func icon_prev(Renderer r, float cx, float cy, int c) {
+    r.setColor(c)
+    r.fillRoundedRect(cx - 10.0, cy - 8.5, 3.0, 17.0, 1.5)
+    ic_tri(r, cx + 8.5, cy - 8.5, cx + 8.5, cy + 8.5, cx - 5.0, cy, c)
+}
+
+// 下一曲：朝右三角 + 竖条
+func icon_next(Renderer r, float cx, float cy, int c) {
+    r.setColor(c)
+    r.fillRoundedRect(cx + 7.0, cy - 8.5, 3.0, 17.0, 1.5)
+    ic_tri(r, cx - 8.5, cy - 8.5, cx - 8.5, cy + 8.5, cx + 5.0, cy, c)
+}
+
+// 播放：朝右三角
+func icon_play(Renderer r, float cx, float cy, int c) {
+    ic_tri(r, cx - 5.5, cy - 9.0, cx - 5.5, cy + 9.0, cx + 9.0, cy, c)
+}
+
+// 暂停：两根圆角竖条
+func icon_pause(Renderer r, float cx, float cy, int c) {
+    r.setColor(c)
+    r.fillRoundedRect(cx - 7.0, cy - 9.0, 4.8, 18.0, 2.0)
+    r.fillRoundedRect(cx + 2.2, cy - 9.0, 4.8, 18.0, 2.0)
+}
+
+// 圆头粗线段（无端帽版）：只画中间的四边形，不在两端补圆 ⇒ 多段拼成的折线不会在接头处糊出圆疙瘩
+//   （随机/循环图标那种"多段折线 + 箭尖"的图形必须用它，否则端帽圆点会盖住箭尖、看起来一团）
+func ic_seg(Renderer r, float x1, float y1, float x2, float y2, float w, int c) {
+    float dx = x2 - x1
+    float dy = y2 - y1
+    float l = maths.sqrt(dx * dx + dy * dy)
+    if l < 0.001 { return }
+    float nx = -dy / l * (w * 0.5)
+    float ny = dx / l * (w * 0.5)
+    ic_tri(r, x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, c)
+    ic_tri(r, x1 + nx, y1 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, c)
+}
+
+// 循环（★ 2026-12-30 改）：方形回路 + 上下两个箭尖（上边向右、下边向左）
+//   为什么换掉原来的"交叉斜线"：那个画法和新增的「随机」撞脸 ⇒ 用户看到两个一样的"循环"✗
+//   ⇒ 循环改成"回路"、随机保留"交叉箭头"，一眼可分 ✓
+func icon_loop(Renderer r, float cx, float cy, int c) {
+    float w = 2.0
+    float hw = 8.6
+    float hh = 6.2
+    // 上边：左端到箭尖前，箭尖朝右
+    ic_seg(r, cx - hw, cy - hh, cx + hw - 4.6, cy - hh, w, c)
+    ic_arrow(r, cx + hw, cy - hh, 12.0, 0.0, 5.0, c)
+    // 右边：右上角 → 右下角（两端与横边接住，不留豁口）
+    ic_seg(r, cx + hw, cy - hh, cx + hw, cy + hh, w, c)
+    // 下边：右端到箭尖前，箭尖朝左
+    ic_seg(r, cx + hw, cy + hh, cx - hw + 4.6, cy + hh, w, c)
+    ic_arrow(r, cx - hw, cy + hh, -12.0, 0.0, 5.0, c)
+    // 左边
+    ic_seg(r, cx - hw, cy + hh, cx - hw, cy - hh, w, c)
+}
+
+// 随机（★ 2026-12-30）：两条交叉的箭头，右端都朝右（经典 shuffle 形状）
+//   与「循环」严格区分：循环是闭合回路，随机是交叉斜线 + 左端短横 ✓
+func icon_shuffle(Renderer r, float cx, float cy, int c) {
+    float w = 2.0
+    float yy = 6.2
+    // 左上横 → 斜下 → 右端短横 → 右向箭尖
+    ic_seg(r, cx - 10.5, cy - yy, cx - 6.4, cy - yy, w, c)
+    ic_seg(r, cx - 6.4, cy - yy, cx + 3.2, cy + yy, w, c)
+    ic_seg(r, cx + 3.2, cy + yy, cx + 6.6, cy + yy, w, c)
+    ic_arrow(r, cx + 10.2, cy + yy, 12.0, 0.0, 5.0, c)
+    // 左下横 → 斜上 → 右端短横 → 右向箭尖
+    ic_seg(r, cx - 10.5, cy + yy, cx - 6.4, cy + yy, w, c)
+    ic_seg(r, cx - 6.4, cy + yy, cx + 3.2, cy - yy, w, c)
+    ic_seg(r, cx + 3.2, cy - yy, cx + 6.6, cy - yy, w, c)
+    ic_arrow(r, cx + 10.2, cy - yy, 12.0, 0.0, 5.0, c)
+}
+
+// 曲库（列表图示）：三行「圆点 + 横线」
+func icon_list(Renderer r, float cx, float cy, int c) {
+    r.setColor(c)
+    float d = 7.0
+    r.fillCircle(cx - 8.5, cy - d, 1.7)
+    r.fillRoundedRect(cx - 4.0, cy - d - 1.2, 14.5, 2.4, 1.2)
+    r.fillCircle(cx - 8.5, cy, 1.7)
+    r.fillRoundedRect(cx - 4.0, cy - 1.2, 14.5, 2.4, 1.2)
+    r.fillCircle(cx - 8.5, cy + d, 1.7)
+    r.fillRoundedRect(cx - 4.0, cy + d - 1.2, 14.5, 2.4, 1.2)
+}
+
+// 收藏（喜欢）：实心心形 = 左圆 + 右圆 + 朝下三角；s 为整体高度量级
+func icon_heart(Renderer r, float cx, float cy, float s, int c) {
+    r.setColor(c)
+    float rr = s * 0.29
+    r.fillCircle(cx - s * 0.255, cy - s * 0.19, rr)
+    r.fillCircle(cx + s * 0.255, cy - s * 0.19, rr)
+    ic_tri(r, cx - s * 0.535, cy - s * 0.06, cx + s * 0.535, cy - s * 0.06, cx, cy + s * 0.52, c)
+}
+
+// 未收藏：空心心形（先画描边色，再用底色画一个缩小的实心 ⇒ 留一圈边）
+func icon_heart_hollow(Renderer r, float cx, float cy, float s, int c, int bg) {
+    icon_heart(r, cx, cy, s, c)
+    icon_heart(r, cx, cy - s * 0.045, s * 0.66, bg)
+}
+
+// 歌单（三条横线 + 音符点）：与曲库图标区分开
+func icon_playlist(Renderer r, float cx, float cy, int c) {
+    r.setColor(c)
+    float d = 6.4
+    r.fillRoundedRect(cx - 10.0, cy - d - 1.3, 15.0, 2.6, 1.3)
+    r.fillRoundedRect(cx - 10.0, cy - 1.3, 15.0, 2.6, 1.3)
+    r.fillRoundedRect(cx - 10.0, cy + d - 1.3, 9.0, 2.6, 1.3)
+    r.fillCircle(cx + 7.6, cy + d - 3.4, 3.1)
+    r.fillRoundedRect(cx + 10.0, cy + d - 12.4, 2.0, 9.4, 1.0)
+}
+
+
+// ===== 自建歌单：一个名字 + 一串歌曲显示名 =====
+struct QmList {
+    string name = ""
+    Array[string] tracks = []
+}
+
+struct QingMeng {
+    Player q
+    Window win
+    VBox root
+    VBox playPage
+    VBox libPage
+    VBox lrcPage
+    VBox findPage
+    VBox settingsPage
+    Canvas cover
+    Canvas splashCanvas
+    Canvas seek
+    Canvas lrcCanvas
+    Label titleLbl
+    Label artistLbl
+    Label lyricLbl
+    Label timeLbl
+    Label hintLbl
+    Label libHint
+    Canvas btnPlay
+    Canvas btnLoop
+    Canvas btnShuffle
+    Canvas btnPrev
+    Canvas btnNext
+    Canvas btnSettings
+    Canvas btnSearch
+    Canvas navLib
+    Font iconFont
+    bool lastPlayingShown = false
+    Ptr sdlLib = null
+    float insetTop = 0.0
+    float insetBottom = 0.0
+    int insetTries = 0
+    bool insetsDone = false
+    Edit findEdit
+    Label findHint
+    Canvas findCanvas
+    Button findGo
+    Button findMore
+    Button findAdd
+    Button findSelAll
+    Font lrcFontBig
+    Font lrcFontMid
+    Font lrcFontSmall
+    string musicDir = ""
+    // ★ 第 2 批：Java 侧 MediaStore 扫描结果缓存（每行一个绝对路径）⇒ 并进曲库
+    string mediaPathsFile = ""
+    string curPage = "play"
+    int pageW = 360
+    Array[string] names = []
+    Array[kw.Song] found = []
+    Channel[string] findRx
+    Channel[string] findDl
+    Channel[string] lyricsRx
+    // 首次启动播种（曲库为空时预置 5 首真歌）
+    Channel[string] seedRx
+    bool seedBusy = false
+    int seedOk = 0
+    Array[string] seedAdded = []
+    bool findBusy = false
+    bool findMoreMode = false
+    bool findHasMore = false
+    int findReq = 0
+    int findPageNo = 0
+    string findKey = ""
+    bool dlBusy = false
+    string dlPath = ""
+    string dlTitle = ""
+    // 找歌多选 → 批量加入播放列表（逐个下载，作业串 rid\tpath\tkeyword\ttitle）
+    Array[int] findSel = []
+    int findScroll = 0
+    Array[string] dlJobs = []
+    bool dlBatch = false
+    int dlBatchTotal = 0
+    int dlBatchDone = 0
+    int dlBatchFail = 0
+    int dlBatchSkip = 0
+    Array[string] dlBatchAdded = []
+    // 启动页 / 封面纹理与缓存状态
+    Ptr[u8]? coverTex = null
+    Ptr[u8]? iconTex = null
+    Ptr[u8]? splashTex = null
+    Ptr[u8]? aboutTex = null
+    Ptr coverRect = null
+    string coverImgPath = ""
+    string coverLoadedFor = ""
+    // ★ 第 3 批：封面抽取挪到线程里；coverWanted 记"正在等哪首的封面"（过期结果直接丢）
+    Channel[string] coverRx
+    string coverWanted = ""
+    // ★ 第 3 批：内嵌标签（标题/歌手/专辑）；切歌时读一次，空的项自动退回文件名拆法
+    string metaFor = ""
+    string metaTitle = ""
+    string metaArtist = ""
+    string metaAlbum = ""
+    string iconPath = ""
+    string splashPath = ""
+    string aboutPath = ""
+    string lastTrackPath = ""
+    int lastLyricIdx = -2
+    bool splashDone = false
+    int splashTicks = 0
+    int stateTick = 0
+    // 主题与设置（持久化到 qm_settings.txt）
+    bool darkMode = false
+    int fontScale = 1                 // 0=小 1=标准 2=大
+    bool autoplayOnStart = false
+    bool isAndroid = false
+    string settingsPath = ""
+    // 上次听到哪（qm_settings.txt 的 last / pos）：
+    //   last = 音频文件 basename（带扩展名 ⇒ 重扫后按名字匹配，路径变了也不怕 ✓）
+    //   pos  = 该首听到的秒数（启动时定位到那儿、**不自动起播** ✓）
+    string lastTrack = ""
+    float lastPos = 0.0
+    int saveTicks = 0                 // 播放中每 50 tick（约 5 秒）落一次盘
+    int cBg = #F4F8ECFF
+    int cCard = #FFFFFFFF
+    int cText = #263021FF
+    int cSub = #7A8870FF
+    int cAccent = #7CB342FF
+    int cAccentText = #FFFFFFFF
+    int cLine = #DDE6D4FF
+    int cBtn = #E9F2DCFF
+    int cCoverBg = #E4F1D3FF
+    int cDim = #A9B5A0FF
+    // 定时关闭
+    int sleepMinutes = 0              // 0=关闭 10/20/30/60/90 / -1=自定义
+    int sleepCustomMin = 20
+    // ★ 第 4 批：按**真实时间**到期（原来减 tick 计数，界面卡一下就会漂）
+    float sleepUntilMs = 0.0          // times.ms() 口径的到期时刻；0 = 未设置
+    int sleepShownMin = -1            // 提示里已经显示过"剩余几钟"，变了才刷新文案
+    bool sleepAfterTrack = false
+    string armedTrack = ""
+    Label sleepHint
+    Button sleepSettingLbl
+    Edit sleepEdit
+    // 播放列表面板 / 关于页
+    VBox sleepPage
+    VBox aboutPage
+    VBox queuePage
+    Label queueHint
+    Canvas queueCanvas
+    int queueScroll = 0
+    // 曲库删除撤销
+    string undoPath = ""
+    string undoName = ""
+    Array[string] undoExtras = []
+    // 播放列表「全部删除」两步确认
+    bool wipeArmed = false
+    int wipeTicks = 0
+    Button queueWipeBtn
+    // 一次性提示（加歌完成等）：自己超时消失，或用户下一次操作时立刻清掉
+    string toastMsg = ""
+    int toastTicks = 0
+
+    // ===== 收藏（喜欢）=====
+    //   判据用「显示名」（= strip_ext(basename(路径))），与曲库列表同一口径 ⇒
+    //   文件挪了位置 / 系统媒体库重扫后路径变了也还认得出（same as qm_settings 的 last=）
+    Array[string] liked = []
+    string likesPath = ""
+    // ===== 最近播放（最新在前，最多 100 条）=====
+    Array[string] recent = []
+    string recentPath = ""
+    Canvas btnLike
+    Canvas libCanvas
+    Label libTitleLbl
+    string libFilter = "all"          // all / like / recent
+    Array[int] libMap = []            // 筛选后的行 → 曲库下标
+    int libScroll = 0
+    // ===== 自建歌单 =====
+    Array[QmList] lists = []
+    string listsPath = ""
+    int curList = -1                  // 正在看的歌单（-1 = 没打开）
+    int listsScroll = 0
+    int plScroll = 0
+    int pickScroll = 0
+    int listDelArm = -1                // 待确认删除的歌单行（两步确认）
+    int listDelTicks = 0
+    VBox listsPage
+    Canvas listsCanvas
+    Label listsHint
+    Edit listNameEdit
+    VBox listDetailPage
+    Canvas listCanvas
+    Label listHint
+    VBox pickPage
+    Canvas pickCanvas
+    Label pickHint
+    // 全库快照（显示名 + 绝对路径）：歌单里只存显示名，播放时按它对回路径
+    Array[string] libAllNames = []
+    Array[string] libAllPaths = []
+    // ===== 存储清理（回收站 / 缓存）=====
+    int trashBytes = 0
+    int trashCount = 0
+    int cacheBytes = 0
+    int cacheCount = 0
+    int freedBytes = 0                 // 本轮清理释放了多少
+    VBox storePage
+    Label storeHint
+    Label storeTrashLbl
+    Label storeCacheLbl
+    Button storeEmptyBtn
+    bool emptyArmed = false
+    int emptyTicks = 0
+
+    // ---------------- 主题与设置持久化 ----------------
+    func fs(float base): float {
+        if fontScale == 0 { return base * 0.86 }
+        if fontScale == 2 { return base * 1.18 }
+        return base
+    }
+
+    func apply_theme() {
+        if darkMode {
+            cBg = #161B14FF
+            cCard = #232A20FF
+            cText = #EDF3E6FF
+            cSub = #9AA892FF
+            cAccent = #9CCC65FF
+            cAccentText = #16200FFF
+            cLine = #354032FF
+            cBtn = #2C3527FF
+            cCoverBg = #253022FF
+            cDim = #6E7C68FF
+        } else {
+            cBg = #F4F8ECFF
+            cCard = #FFFFFFFF
+            cText = #263021FF
+            cSub = #7A8870FF
+            cAccent = #7CB342FF
+            cAccentText = #FFFFFFFF
+            cLine = #DDE6D4FF
+            cBtn = #E9F2DCFF
+            cCoverBg = #E4F1D3FF
+            cDim = #A9B5A0FF
+        }
+        // 同步整套 SDL 主题（滚动条/边框/控件底色等不再残留浅色主题），
+        // 并把每帧清屏底色统一成 cBg：逻辑窗宽 × 密度与物理像素有取整差，
+        // 右侧露出的几像素就不会再形成浅色"漏光"边 ✓
+        Theme th = SDL3.lightTheme()
+        if darkMode { th = SDL3.darkTheme() }
+        th.bg = cBg
+        SDL3.setTheme(th)
+    }
+
+    func emit_theme_state() {
+        int v = 0
+        if darkMode { v = 1 }
+        print("[QMTHEME]|" + _str(v))
+    }
+
+    func load_settings() {
+        settingsPath = dirs.join(dirs.script_dir(), "qm_settings.txt")
+        if files.exists(settingsPath) {
+            string raw = files.read(settingsPath)
+            Array[string] lines = strings.split(raw, "\n")
+            int i = 0
+            while i < lines.len() {
+                string ln = strings.trim(lines[i])
+                if ln.starts_with("dark=") {
+                    darkMode = _int(strings.slice(ln, 5, ln.len() - 1)) == 1
+                }
+                if ln.starts_with("font=") {
+                    fontScale = _int(strings.slice(ln, 5, ln.len() - 1))
+                }
+                if ln.starts_with("autoplay=") {
+                    autoplayOnStart = _int(strings.slice(ln, 9, ln.len() - 1)) == 1
+                }
+                if ln.starts_with("shuffle=") {
+                    q.shuffle = _int(strings.slice(ln, 8, ln.len() - 1)) == 1
+                }
+                if ln.starts_with("last=") {
+                    if ln.len() > 5 { lastTrack = strings.slice(ln, 5, ln.len() - 1) }
+                }
+                if ln.starts_with("pos=") {
+                    if ln.len() > 4 { lastPos = _float(strings.slice(ln, 4, ln.len() - 1)) }
+                }
+                i = i + 1
+            }
+        }
+        if fontScale < 0 { fontScale = 0 }
+        if fontScale > 2 { fontScale = 2 }
+        apply_theme()
+    }
+
+    func save_settings() {
+        if settingsPath == "" { return }
+        string dv = "0"
+        if darkMode { dv = "1" }
+        string av = "0"
+        if autoplayOnStart { av = "1" }
+        string sv = "0"
+        if q.shuffle { sv = "1" }
+        // 上次听到哪：以播放器当前状态为准（没载入任何一首 ⇒ 保留字段里的旧值）
+        string lp = lastTrack
+        float lv = lastPos
+        if q.current() != "" {
+            lp = dirs.basename(q.current())
+            lv = q.position()
+            lastTrack = lp
+            lastPos = lv
+        }
+        files.write(settingsPath, "dark=" + dv + "\nfont=" + _str(fontScale) + "\nautoplay=" + av + "\nshuffle=" + sv
+                    + "\nlast=" + lp + "\npos=" + _str(lv) + "\n")
+    }
+
+    func rebuild_pages() {
+        build_play()
+        build_lib()
+        build_lrc()
+        build_find()
+        build_settings()
+        build_sleep()
+        build_about()
+        build_queue()
+        build_lists()
+        build_list_detail()
+        build_pick()
+        build_store()
+        show_page(curPage)
+        sync_ui()
+    }
+
+    // ---------------- 收藏（喜欢）----------------
+    //   文件一行一首（显示名，不含扩展名），与 qm_settings.txt 同样的"纯文本行"口径
+    func load_likes() {
+        likesPath = dirs.join(dirs.script_dir(), "qm_likes.txt")
+        liked = []
+        if not files.exists(likesPath) { return }
+        string raw = ""
+        try { raw = files.read(likesPath) } catch e { raw = "" }
+        Array[string] lines = strings.split(raw, "\n")
+        int i = 0
+        while i < lines.len() {
+            string ln = strings.trim(lines[i])
+            if ln != "" and idx_in(liked, ln) < 0 { liked.add(ln) }
+            i = i + 1
+        }
+    }
+
+    func save_likes() {
+        if likesPath == "" { return }
+        string out = ""
+        int i = 0
+        while i < liked.len() {
+            out = out + liked[i] + "\n"
+            i = i + 1
+        }
+        try { files.write(likesPath, out) } catch e { print("[qm] likes write fail " + _str(e)) }
+    }
+
+    func is_liked(string nm): bool {
+        if nm == "" { return false }
+        return idx_in(liked, nm) >= 0
+    }
+
+    // 当前这首的显示名（没载入 ⇒ ""）
+    func cur_track_name(): string {
+        string c = q.current()
+        if c == "" { return "" }
+        return pl.strip_ext(dirs.basename(c))
+    }
+
+    // 收藏 / 取消收藏（按显示名）；返回 true = 现在已收藏
+    func toggle_like(string nm): bool {
+        if nm == "" { return false }
+        int at = idx_in(liked, nm)
+        if at >= 0 {
+            liked.remove(at)
+            save_likes()
+            return false
+        }
+        liked.add(nm)
+        save_likes()
+        return true
+    }
+
+    func like_current() {
+        clear_toast()
+        string nm = cur_track_name()
+        if nm == "" {
+            show_toast("先选一首歌播放，再点上方心形收藏")
+            return
+        }
+        if toggle_like(nm) { show_toast("已喜欢「" + nm + "」") }
+        else { show_toast("已取消喜欢「" + nm + "」") }
+        apply_lib_filter()
+        SDL3.markFrameRedraw()
+    }
+
+    // ---------------- 最近播放 ----------------
+    //   换歌时记一笔（最新在前、同名去重、最多 100 条）；同样只存显示名
+    func load_recent() {
+        recentPath = dirs.join(dirs.script_dir(), "qm_recent.txt")
+        recent = []
+        if not files.exists(recentPath) { return }
+        string raw = ""
+        try { raw = files.read(recentPath) } catch e { raw = "" }
+        Array[string] lines = strings.split(raw, "\n")
+        int i = 0
+        while i < lines.len() {
+            string ln = strings.trim(lines[i])
+            if ln != "" and idx_in(recent, ln) < 0 {
+                if recent.len() < RECENT_MAX { recent.add(ln) }
+            }
+            i = i + 1
+        }
+    }
+
+    func save_recent() {
+        if recentPath == "" { return }
+        string out = ""
+        int i = 0
+        while i < recent.len() {
+            out = out + recent[i] + "\n"
+            i = i + 1
+        }
+        try { files.write(recentPath, out) } catch e { print("[qm] recent write fail " + _str(e)) }
+    }
+
+    func push_recent(string nm) {
+        if nm == "" { return }
+        if recent.len() > 0 and recent[0] == nm { return }     // 同一首连着放不重复记
+        int at = idx_in(recent, nm)
+        if at >= 0 { recent.remove(at) }
+        recent.insert(0, nm)
+        while recent.len() > RECENT_MAX {
+            recent.remove(recent.len() - 1)
+        }
+        save_recent()
+    }
+
+    // ---------------- 页面切换 ----------------
+    func show_toast(string msg) {
+        toastMsg = msg
+        toastTicks = 80
+        hintLbl.set_text(msg)
+        SDL3.markFrameRedraw()
+    }
+
+    func clear_toast() {
+        if toastTicks > 0 {
+            toastTicks = 0
+            if hintLbl != null and hintLbl.get_text() == toastMsg { hintLbl.set_text("") }
+            toastMsg = ""
+            SDL3.markFrameRedraw()
+        }
+    }
+
+    func show_page(string name) {
+        clear_toast()
+        // 离开播放列表页就取消「全部删除」的确认状态，防止下次进来一点就误删
+        if name != "queue" and wipeArmed {
+            wipeArmed = false
+            wipeTicks = 0
+            if queueWipeBtn != null { queueWipeBtn.set_text("全部删除") }
+        }
+        curPage = name
+        root.set_bg_color(cBg)       // 主题底色同步（深浅模式切换后背景不再残留浅灰）
+        root.clear()                 // 页面常驻，只换上场名单（不 dispose ✓）
+        // 进曲库页时按当前收藏/曲库重建一遍筛选映射（切歌、加歌、收藏后都可能是新状态）
+        if name == "lib" { apply_lib_filter() }
+        if name == "play" { root.add(playPage, {grow: 1, shrink: 1}) }
+        if name == "lib"  { root.add(libPage,  {grow: 1, shrink: 1}) }
+        if name == "lrc"  { root.add(lrcPage,  {grow: 1, shrink: 1}) }
+        if name == "find" { root.add(findPage, {grow: 1, shrink: 1}) }
+        if name == "settings" { root.add(settingsPage, {grow: 1, shrink: 1}) }
+        if name == "sleep" { root.add(sleepPage, {grow: 1, shrink: 1}) }
+        if name == "about" { root.add(aboutPage, {grow: 1, shrink: 1}) }
+        if name == "queue" { root.add(queuePage, {grow: 1, shrink: 1}) }
+        if name == "lists" { root.add(listsPage, {grow: 1, shrink: 1}) }
+        if name == "listdetail" { root.add(listDetailPage, {grow: 1, shrink: 1}) }
+        if name == "picksong" { root.add(pickPage, {grow: 1, shrink: 1}) }
+        if name == "store" { root.add(storePage, {grow: 1, shrink: 1}) }
+        SDL3.markFrameRedraw()
+    }
+
+    // ---------------- 播放页 ----------------
+    func build_play() {
+        playPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 10, justify: 5})
+
+        // 顶部栏：左上设置入口（预留），右上搜索入口（进找歌页）；中间留空
+        var topbar = SDL3.createHBox({h: 44, pad_x: 0, pad_y: 0, spacing: 0})
+        btnSettings = SDL3.createCanvas({w: 44, h: 44, pad: 0, border: false, border_w: 0})
+        btnSettings.set_bg_color(#00000000)
+        btnSettings.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            icon_sliders(r, ox + 22.0, oy + 22.0, cText, cAccent, cBg)
+        })
+        btnSettings.on_click(func(float cx, float cy, int btn) { show_page("settings") })
+        btnSearch = SDL3.createCanvas({w: 44, h: 44, pad: 0, border: false, border_w: 0})
+        btnSearch.set_bg_color(#00000000)
+        btnSearch.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            icon_search(r, ox + 22.0, oy + 22.0, cText, cBg)
+        })
+        btnSearch.on_click(func(float cx, float cy, int btn) { show_page("find") })
+        // 收藏（喜欢）当前这首：收藏 = 青柠实心；未收藏 = 空心
+        btnLike = SDL3.createCanvas({w: 44, h: 44, pad: 0, border: false, border_w: 0})
+        btnLike.set_bg_color(#00000000)
+        btnLike.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            float cx = ox + cw * 0.5
+            float cy = oy + ch * 0.5
+            if is_liked(cur_track_name()) {
+                icon_heart(r, cx, cy, 23.0, cAccent)
+            } else {
+                icon_heart_hollow(r, cx, cy, 23.0, cDim, cBg)
+            }
+        })
+        btnLike.on_click(func(float cx, float cy, int btn) { like_current() })
+        var tbSpacer = SDL3.createCanvas({w: 10, h: 10, pad: 0, border: false, border_w: 0})
+        tbSpacer.set_bg_color(#00000000)
+        var tbSpacer2 = SDL3.createCanvas({w: 10, h: 10, pad: 0, border: false, border_w: 0})
+        tbSpacer2.set_bg_color(#00000000)
+        topbar.add(btnSettings, {grow: 0, shrink: 0})
+        topbar.add(tbSpacer, {grow: 1, shrink: 1})
+        topbar.add(btnLike, {grow: 0, shrink: 0})
+        topbar.add(tbSpacer2, {grow: 1, shrink: 1})
+        topbar.add(btnSearch, {grow: 0, shrink: 0})
+        playPage.add(topbar, {grow: 0, shrink: 0, basis: 44, align: 3})
+
+        // 封面区：当前曲目的内嵌专辑封面（圆角方形）；无封面用青檬图标兜底；点封面进歌词页
+        cover = SDL3.createCanvas({w: pageW, h: 300, pad: 0, border: false, border_w: 0})
+        cover.set_bg_color(#00000000)
+        cover.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            float s = cw
+            if ch < s { s = ch }
+            float x0 = ox + (cw - s) * 0.5
+            float y0 = oy + (ch - s) * 0.5
+            // 曲目变了才换纹理（每帧重建太费）
+            if coverImgPath != coverLoadedFor {
+                if coverTex != null { SDL3.destroyTexture(coverTex); coverTex = null }
+                coverLoadedFor = coverImgPath
+                if coverImgPath != "" { coverTex = SDL3.loadImageTexture(r.handle, coverImgPath) }
+            }
+            if coverTex != null {
+                // 不再先铺圆角占位底色：占位 AA 边与纹理蒙版不完全重合，四角会露出一圈淡绿
+                if coverRect == null { coverRect = ffi.malloc(16) }
+                ffi.write_float(coverRect, 0, x0)
+                ffi.write_float(coverRect, 4, y0)
+                ffi.write_float(coverRect, 8, s)
+                ffi.write_float(coverRect, 12, s)
+                r.drawTextureRounded(coverTex, null, coverRect, 5.0)
+            } else {
+                if iconTex == null and iconPath != "" and files.exists(iconPath) {
+                    iconTex = SDL3.loadImageTexture(r.handle, iconPath)
+                }
+                if iconTex != null {
+                    // 占位：圆角底板 + 居中柠檬图标（图标自带圆角，当 App 徽标用，和封面圆角统一）
+                    r.setColor(cCoverBg)
+                    r.fillRoundedRect(x0, y0, s, s, 5.0)
+                    float iw = s * 0.62
+                    float ix = x0 + (s - iw) * 0.5
+                    float iy = y0 + (s - iw) * 0.5
+                    r.drawTextureAt(iconTex, ix, iy, iw, iw)
+                } else {
+                    r.setColor(cCoverBg)
+                    r.fillRoundedRect(x0, y0, s, s, 5.0)
+                }
+            }
+        })
+        cover.on_click(func(float cx, float cy, int btn) { show_page("lrc") })
+        playPage.add(cover, {grow: 0, shrink: 1, basis: 300, minH: 200})
+
+        titleLbl = SDL3.createLabel({text: "青檬", font_size: fs(24), align: 1, align_box: true, truncate: 1, max_w: _float(pageW), text_color: cText})
+        playPage.add(titleLbl, {grow: 0, shrink: 0, basis: 34, align: 3})
+        artistLbl = SDL3.createLabel({text: "尚未播放", font_size: fs(14), align: 1, align_box: true, truncate: 1, max_w: _float(pageW), text_color: cSub})
+        playPage.add(artistLbl, {grow: 0, shrink: 0, basis: 24, align: 3})
+
+        // 单行当前歌词（居中、次要色、超长截断）；全屏歌词仍点封面进入
+        lyricLbl = SDL3.createLabel({text: "", font_size: fs(14), align: 1, align_box: true, truncate: 1, max_w: _float(pageW), text_color: cSub})
+        playPage.add(lyricLbl, {grow: 0, shrink: 0, basis: 24, align: 3})
+
+        seek = SDL3.createCanvas({w: pageW, h: 24, pad: 0, border: false, border_w: 0})
+        seek.set_bg_color(#00000000)
+        seek.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            float ratio = q.ratio()
+            if ratio < 0.0 { ratio = 0.0 }
+            if ratio > 1.0 { ratio = 1.0 }
+            float by = oy + ch * 0.5 - 3.0
+            r.setColor(cLine)
+            r.fillRoundedRect(ox, by, cw, 6.0, 3.0)
+            if ratio > 0.0 {
+                r.setColor(cAccent)
+                r.fillRoundedRect(ox, by, cw * ratio, 6.0, 3.0)
+            }
+            r.setColor(cAccent)
+            // 圆点半径 7：左右夹在轨道内，否则 ratio=0 时左半被画布裁掉
+            float dotx = ox + cw * ratio
+            if dotx < ox + 7.0 { dotx = ox + 7.0 }
+            if dotx > ox + cw - 7.0 { dotx = ox + cw - 7.0 }
+            r.fillCircle(dotx, by + 3.0, 7.0)
+        })
+        seek.on_click(func(float cx, float cy, int btn) {
+            clear_toast()
+            float ww = seek.get_w() - 14.0
+            float rr = (cx - 7.0) / ww
+            if rr < 0.0 { rr = 0.0 }
+            if rr > 1.0 { rr = 1.0 }
+            // 暂停时拖进度不该把歌放出来（seek_seconds 内部会 resume）：记下原状态再还原
+            bool wasPlaying = q.playing
+            if q.can_seek() { q.seek_ratio(rr) }
+            if not wasPlaying and q.playing { q.toggle() }
+            // 暂停时拖完进度就落一次盘：否则杀掉应用后再进还是旧位置
+            if q.current() != "" { save_settings() }
+            SDL3.markFrameRedraw()
+        })
+        playPage.add(seek, {grow: 0, shrink: 0, basis: 28})
+
+        timeLbl = SDL3.createLabel({text: "0:00 / 0:00", font_size: fs(12), align: 1, align_box: true, text_color: cSub})
+        playPage.add(timeLbl, {grow: 0, shrink: 0, basis: 20, align: 3})
+
+        // 传输控制：上一曲 / 播放暂停（青柠圆钮）/ 下一曲 —— 纯矢量图标，无文字按钮
+        var ctrl = SDL3.createHBox({h: 72, pad_x: 0, pad_y: 0, spacing: 20, justify: 1})
+        btnPrev = SDL3.createCanvas({w: 56, h: 72, pad: 0, border: false, border_w: 0})
+        btnPrev.set_bg_color(#00000000)
+        btnPrev.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            icon_prev(r, ox + cw * 0.5, oy + ch * 0.5, cText)
+        })
+        btnPrev.on_click(func(float cx, float cy, int btn) {
+            clear_toast()
+            q.prev()
+            SDL3.markFrameRedraw()
+        })
+        btnPlay = SDL3.createCanvas({w: 72, h: 72, pad: 0, border: false, border_w: 0})
+        btnPlay.set_bg_color(#00000000)
+        btnPlay.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            float cx = ox + cw * 0.5
+            float cy = oy + ch * 0.5
+            r.setColor(cAccent)
+            r.fillCircle(cx, cy, 33.0)
+            if q.playing {
+                icon_pause(r, cx, cy, #FFFFFFFF)
+            } else {
+                icon_play(r, cx + 1.5, cy, #FFFFFFFF)
+            }
+        })
+        btnPlay.on_click(func(float cx, float cy, int btn) {
+            clear_toast()
+            q.toggle()
+            // 首次开播后把「点播放开始」的初始提示换掉（下载提示等其他文案不受影响）
+            if q.playing and hintLbl.get_text() == "已载入 " + _str(names.len()) + " 首，点播放开始" {
+                hintLbl.set_text("已载入 " + _str(names.len()) + " 首")
+            }
+            SDL3.markFrameRedraw()
+        })
+        btnNext = SDL3.createCanvas({w: 56, h: 72, pad: 0, border: false, border_w: 0})
+        btnNext.set_bg_color(#00000000)
+        btnNext.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            icon_next(r, ox + cw * 0.5, oy + ch * 0.5, cText)
+        })
+        btnNext.on_click(func(float cx, float cy, int btn) {
+            clear_toast()
+            q.next()
+            SDL3.markFrameRedraw()
+        })
+        ctrl.add(btnPrev, {grow: 0, shrink: 0})
+        ctrl.add(btnPlay, {grow: 0, shrink: 0})
+        ctrl.add(btnNext, {grow: 0, shrink: 0})
+        playPage.add(ctrl, {grow: 0, shrink: 0, basis: 72, align: 3})
+
+        hintLbl = SDL3.createLabel({text: "", font_size: fs(12), align: 1, align_box: true, truncate: 1, max_w: _float(pageW), text_color: cSub})
+        playPage.add(hintLbl, {grow: 0, shrink: 0, basis: 20, align: 3})
+
+        // 底部栏：随机 + 循环模式图标 + 曲库（列表）图标；搜索已上移到右上角
+        iconFont = SDL3.createFontAuto(fs(10.0))
+        var nav = SDL3.createHBox({h: 44, pad_x: 0, pad_y: 0, spacing: 48, justify: 1})
+        btnShuffle = SDL3.createCanvas({w: 56, h: 44, pad: 0, border: false, border_w: 0})
+        btnShuffle.set_bg_color(#00000000)
+        btnShuffle.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            // 随机开着：青柠主色；关着：浅灰绿
+            int c = cDim
+            if q.shuffle { c = cAccent }
+            icon_shuffle(r, ox + cw * 0.5, oy + ch * 0.5, c)
+        })
+        btnShuffle.on_click(func(float cx, float cy, int btn) {
+            clear_toast()
+            q.toggle_shuffle()
+            save_settings()                 // 随机状态落盘 ✓
+            sync_loop()
+        })
+        btnLoop = SDL3.createCanvas({w: 56, h: 44, pad: 0, border: false, border_w: 0})
+        btnLoop.set_bg_color(#00000000)
+        btnLoop.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            float cx = ox + cw * 0.5
+            float cy = oy + ch * 0.5
+            // 不循环：浅灰绿；列表循环 / 单曲循环：青柠主色；单曲循环右上角加「1」角标
+            int c = cDim
+            if q.loopMode == 1 { c = cAccent }
+            if q.loopMode == 2 { c = cAccent }
+            icon_loop(r, cx, cy, c)
+            if q.loopMode == 2 {
+                float bx = cx + 12.0
+                float by = cy - 10.0
+                r.setColor(cBg)
+                r.fillCircle(bx, by, 7.8)
+                r.setColor(cAccent)
+                r.fillCircle(bx, by, 6.2)
+                if iconFont.ok {
+                    var[float, float](tw, th) = iconFont.measureString("1")
+                    r.drawTextCentered(iconFont, "1", bx - 6.2, 12.4, by - th * 0.5, #FFFFFFFF)
+                }
+            }
+        })
+        btnLoop.on_click(func(float cx, float cy, int btn) {
+            clear_toast()
+            int m = q.loopMode + 1
+            if m > 2 { m = 0 }
+            q.loopMode = m
+            sync_loop()
+        })
+        navLib = SDL3.createCanvas({w: 56, h: 44, pad: 0, border: false, border_w: 0})
+        navLib.set_bg_color(#00000000)
+        navLib.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            icon_list(r, ox + cw * 0.5, oy + ch * 0.5, cText)
+        })
+        navLib.on_click(func(float cx, float cy, int btn) { build_queue(); show_page("queue") })
+        nav.add(btnShuffle, {grow: 0, shrink: 0})
+        nav.add(btnLoop, {grow: 0, shrink: 0})
+        nav.add(navLib, {grow: 0, shrink: 0})
+        playPage.add(nav, {grow: 0, shrink: 0, basis: 44, align: 3})
+        sync_loop()
+    }
+
+    func sync_loop() {
+        // 图标颜色 / 角标由 on_draw 直接读 q.loopMode / q.shuffle 实时决定，这里只负责文案提示与重绘
+        if q.shuffle {
+            if q.loopMode == 2 { hintLbl.set_text("播放模式：随机 + 单曲循环") }
+            else { hintLbl.set_text("播放模式：随机播放") }
+        }
+        if not q.shuffle {
+            if q.loopMode == 0 { hintLbl.set_text("播放模式：不循环") }
+            if q.loopMode == 1 { hintLbl.set_text("播放模式：列表循环") }
+            if q.loopMode == 2 { hintLbl.set_text("播放模式：单曲循环") }
+        }
+        SDL3.markFrameRedraw()
+    }
+
+    // ---------------- 曲库页 ----------------
+    //   自绘分页列表（每页 8 行）：左侧 ♥ 点一下收藏/取消，点行播放
+    //   ⇒ 原来的 ListBox 只能整行选中，没有"行内 ♥"的位置，这里换成分页画布（与播放列表页同款）
+    func build_lib() {
+        libPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 8})
+        libTitleLbl = SDL3.createLabel({text: "曲库", font_size: fs(22), text_color: cText})
+        libPage.add(libTitleLbl, {grow: 0, shrink: 0, basis: 32})
+        libHint = SDL3.createLabel({text: "", font_size: fs(12), truncate: 1, max_w: _float(pageW), text_color: cSub})
+        libPage.add(libHint, {grow: 0, shrink: 0, basis: 20})
+
+        // 筛选入口：全部 / 喜欢的歌 / 最近播放
+        var frow = SDL3.createHBox({h: 40, pad_x: 0, pad_y: 0, spacing: 8})
+        var bAll = SDL3.createButton({text: "全部", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bAll.on_click(func() { set_lib_filter("all") })
+        var bLike = SDL3.createButton({text: "喜欢的歌", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bLike.on_click(func() { set_lib_filter("like") })
+        var bRecent = SDL3.createButton({text: "最近播放", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bRecent.on_click(func() { set_lib_filter("recent") })
+        frow.add(bAll, {grow: 1, shrink: 1})
+        frow.add(bLike, {grow: 1, shrink: 1})
+        frow.add(bRecent, {grow: 1, shrink: 1})
+        libPage.add(frow, {grow: 0, shrink: 0, basis: 40, align: 3})
+
+        libCanvas = SDL3.createCanvas({w: pageW, h: 420, pad: 0, border: false, border_w: 0})
+        libCanvas.set_bg_color(#00000000)
+        libCanvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            int rowH = 46
+            int first = libScroll
+            int n = libMap.len()
+            int k = 0
+            while k < LIB_ROWS {
+                int pos = first + k
+                if pos >= n { break }
+                int idx = libMap[pos]
+                if idx < 0 or idx >= names.len() { k = k + 1; continue }
+                string txt = names[idx]
+                float y = oy + _float(k) * _float(rowH)
+                // 当前这首：current_name() 在扫目录口径下带扩展名 ⇒ 统一折成"无扩展名"再比
+                bool cur = pl.strip_ext(dirs.basename(q.current_name())) == txt
+                int rowBg = cBtn
+                int rowFg = cText
+                if cur { rowBg = cCard; rowFg = cAccent }
+                r.setColor(rowBg)
+                r.fillRoundedRect(ox, y + 2.0, cw, _float(rowH) - 4.0, 10.0)
+                // 左：♥（收藏态实心青柠 / 未收藏空心）
+                float hx = ox + 23.0
+                float hy = y + _float(rowH) * 0.5
+                if is_liked(txt) { icon_heart(r, hx, hy, 20.0, cAccent) }
+                else { icon_heart_hollow(r, hx, hy, 20.0, cDim, rowBg) }
+                // 中：歌名（超宽截断）
+                if lrcFontMid.ok {
+                    string show = txt
+                    float maxTw = cw - 62.0
+                    var[float, float](tw0, th0) = lrcFontMid.measureString(show)
+                    if tw0 > maxTw {
+                        if strings.len(show) > 36 { show = strings.slice(show, 0, 35) }
+                        while strings.len(show) > 1 {
+                            var[float, float](tw, th) = lrcFontMid.measureString(show + "…")
+                            if tw <= maxTw { break }
+                            show = strings.slice(show, 0, strings.len(show) - 2)
+                        }
+                        show = show + "…"
+                    }
+                    r.drawText(lrcFontMid, show, ox + 46.0, y + 12.0, rowFg)
+                }
+                if cur {
+                    r.setColor(cAccent)
+                    r.fillRoundedRect(ox + 6.0, y + 34.0, 8.0, 3.0, 1.5)
+                }
+                k = k + 1
+            }
+            if n == 0 {
+                if lrcFontSmall.ok {
+                    string empty = "曲库里还没有歌"
+                    if libFilter == "like" { empty = "还没有喜欢的歌 —— 点歌名左边的心形就能收藏" }
+                    if libFilter == "recent" { empty = "还没播放过歌 —— 放一首就会记在这里" }
+                    r.drawTextCentered(lrcFontSmall, empty, ox, cw, oy + ch * 0.42, cDim)
+                }
+            } else if libScroll > 0 or first + LIB_ROWS < n {
+                string pageTxt = "↑↓ " + _str(libScroll / LIB_ROWS + 1) + "/" + _str((n + LIB_ROWS - 1) / LIB_ROWS)
+                if lrcFontSmall.ok { r.drawTextCentered(lrcFontSmall, pageTxt, ox, cw, oy + ch - 18.0, cSub) }
+            }
+        })
+        libCanvas.on_click(func(float cx, float cy, int btn) {
+            int row = _int(cy / 46.0)
+            int pos = libScroll + row
+            if pos < 0 or pos >= libMap.len() { return }
+            int idx = libMap[pos]
+            if idx < 0 or idx >= names.len() { return }
+            clear_toast()
+            if cx < 46.0 {
+                string nm = names[idx]
+                if toggle_like(nm) { show_toast("已喜欢「" + nm + "」") }
+                else { show_toast("已取消喜欢「" + nm + "」") }
+                apply_lib_filter()
+            } else {
+                if q.play_index(idx) { show_page("play") }
+                else { libHint.set_text(q.err) }
+            }
+            SDL3.markFrameRedraw()
+        })
+        libPage.add(libCanvas, {grow: 1, shrink: 1, basis: 420})
+
+        var prow = SDL3.createHBox({h: 40, pad_x: 0, pad_y: 0, spacing: 8})
+        var bUp = SDL3.createButton({text: "上一页", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bUp.on_click(func() {
+            if libScroll >= LIB_ROWS { libScroll = libScroll - LIB_ROWS }
+            SDL3.markFrameRedraw()
+        })
+        var bDown = SDL3.createButton({text: "下一页", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bDown.on_click(func() {
+            if libScroll + LIB_ROWS < libMap.len() { libScroll = libScroll + LIB_ROWS }
+            SDL3.markFrameRedraw()
+        })
+        prow.add(bUp, {grow: 1, shrink: 1})
+        prow.add(bDown, {grow: 1, shrink: 1})
+        libPage.add(prow, {grow: 0, shrink: 0, basis: 40, align: 3})
+
+        var row = SDL3.createHBox({h: 44, pad_x: 0, pad_y: 0, spacing: 8})
+        var bLists = SDL3.createButton({text: "歌单", h: 40, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        bLists.on_click(func() { build_lists(); show_page("lists") })
+        var back = SDL3.createButton({text: "返回播放", h: 40, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { show_page("play") })
+        var rescan = SDL3.createButton({text: "重扫目录", h: 40, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        rescan.on_click(func() { scan_music() })
+        row.add(bLists, {grow: 0, shrink: 0, basis: 76})
+        row.add(back, {grow: 1, shrink: 1})
+        row.add(rescan, {grow: 1, shrink: 1})
+        libPage.add(row, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+    // ---------------- 曲库筛选（全部 / 喜欢的歌）----------------
+    func set_lib_filter(string f) {
+        libFilter = f
+        libScroll = 0
+        apply_lib_filter()
+    }
+
+    // 按筛选重建"行 → 曲库下标"映射，并同步标题/提示
+    func apply_lib_filter() {
+        libMap = []
+        if libFilter == "recent" {
+            // 最近播放按"听过的先后"排（最新在最上面），曲库里找不到的（已删）跳过
+            int r = 0
+            while r < recent.len() {
+                int k = 0
+                while k < names.len() {
+                    if names[k] == recent[r] and (libMap.len() == 0 or libMap[libMap.len() - 1] != k) {
+                        bool dup = false
+                        int d = 0
+                        while d < libMap.len() {
+                            if libMap[d] == k { dup = true }
+                            d = d + 1
+                        }
+                        if not dup { libMap.add(k); k = names.len() }
+                    }
+                    k = k + 1
+                }
+                r = r + 1
+            }
+        } else {
+            int i = 0
+            while i < names.len() {
+                bool keep = true
+                if libFilter == "like" { keep = is_liked(names[i]) }
+                if keep { libMap.add(i) }
+                i = i + 1
+            }
+        }
+        if libScroll >= libMap.len() and libScroll > 0 { libScroll = 0 }
+        if libTitleLbl != null {
+            if libFilter == "like" { libTitleLbl.set_text("喜欢的歌") }
+            else if libFilter == "recent" { libTitleLbl.set_text("最近播放") }
+            else { libTitleLbl.set_text("曲库") }
+        }
+        if libHint != null {
+            string h = "共 " + _str(libMap.len()) + " 首 · 点行播放 · 点左边心形收藏"
+            if libFilter == "like" {
+                h = "喜欢的歌 " + _str(libMap.len()) + " 首 · 点行播放 · 再点心形取消"
+            }
+            if libFilter == "recent" {
+                h = "最近播放 " + _str(libMap.len()) + " 首 · 最新在前 · 点行播放"
+            }
+            if q.has_queue() { h = h + " · 歌单播放中" }
+            libHint.set_text(h)
+        }
+        SDL3.markFrameRedraw()
+    }
+
+    // ---------------- 自建歌单 ----------------
+    //   落盘 qm_lists.txt（一行一条）：`#歌单名` 开头，后面每行一首（显示名，不含扩展名）
+    func load_lists() {
+        listsPath = dirs.join(dirs.script_dir(), "qm_lists.txt")
+        lists = []
+        if not files.exists(listsPath) { return }
+        string raw = ""
+        try { raw = files.read(listsPath) } catch e { raw = "" }
+        Array[string] lines = strings.split(raw, "\n")
+        int i = 0
+        while i < lines.len() {
+            string ln = strings.trim(lines[i])
+            if ln.starts_with("#") {
+                string nm = strings.trim(strings.slice(ln, 1, ln.len() - 1))
+                if nm != "" { lists.add(new QmList(name = nm)) }
+            } else if ln != "" and lists.len() > 0 {
+                QmList last = lists[lists.len() - 1]
+                if idx_in(last.tracks, ln) < 0 { last.tracks.add(ln) }
+            }
+            i = i + 1
+        }
+    }
+
+    func save_lists() {
+        if listsPath == "" { return }
+        string out = ""
+        int i = 0
+        while i < lists.len() {
+            out = out + "#" + lists[i].name + "\n"
+            int k = 0
+            while k < lists[i].tracks.len() {
+                out = out + lists[i].tracks[k] + "\n"
+                k = k + 1
+            }
+            i = i + 1
+        }
+        try { files.write(listsPath, out) } catch e { print("[qm] lists write fail " + _str(e)) }
+    }
+
+    // 歌单名规范化：去掉换行与 '#'（'#' 是文件格式里的分隔符），限 24 字
+    func clean_list_name(string s): string {
+        string out = strings.replace(s, "\n", " ")
+        out = strings.replace(out, "\r", " ")
+        out = strings.replace(out, "#", " ")
+        out = strings.trim(out)
+        if strings.len(out) > 24 { out = strings.slice(out, 0, 23) }
+        return out
+    }
+
+    func create_list(string rawName) {
+        string nm = clean_list_name(rawName)
+        if listsHint != null {
+            if nm == "" { listsHint.set_text("先输入歌单名字，再点「创建歌单」"); return }
+            int i = 0
+            while i < lists.len() {
+                if lists[i].name == nm { listsHint.set_text("已经有同名歌单了"); return }
+                i = i + 1
+            }
+        }
+        lists.add(new QmList(name = nm))
+        save_lists()
+        build_lists()
+        show_page("lists")
+        listsHint.set_text("已创建歌单「" + nm + "」")
+        SDL3.markFrameRedraw()
+    }
+
+    func delete_list(int li) {
+        if li < 0 or li >= lists.len() { return }
+        string nm = lists[li].name
+        lists.remove(li)
+        save_lists()
+        if curList == li { curList = -1 }
+        if curList > li { curList = curList - 1 }
+        build_lists()
+        show_page("lists")
+        listsHint.set_text("已删除歌单「" + nm + "」")
+        SDL3.markFrameRedraw()
+    }
+
+    func add_to_list(int li, string nm) {
+        if li < 0 or li >= lists.len() or nm == "" { return }
+        QmList l = lists[li]
+        if idx_in(l.tracks, nm) >= 0 { return }
+        l.tracks.add(nm)
+        save_lists()
+    }
+
+    func remove_from_list(int li, int ti) {
+        if li < 0 or li >= lists.len() { return }
+        QmList l = lists[li]
+        if ti < 0 or ti >= l.tracks.len() { return }
+        l.tracks.remove(ti)
+        save_lists()
+    }
+
+    // 显示名 → 绝对路径（先查全库快照，再兜底查当前播放器列表）
+    func path_of_name(string nm): string {
+        if nm == "" { return "" }
+        int i = 0
+        while i < libAllNames.len() {
+            if libAllNames[i] == nm and i < libAllPaths.len() { return libAllPaths[i] }
+            i = i + 1
+        }
+        int k = 0
+        while k < q.count() {
+            string p = q.local_file_at(k)
+            if p != "" and pl.strip_ext(dirs.basename(p)) == nm { return p }
+            k = k + 1
+        }
+        return ""
+    }
+
+    // 按歌单播放：把歌单整表喂成播放队列（Player 的队列模式），从第 from 首起播
+    //   ⇒ 播放器内部"下一首/上一首/随机/循环"全都在歌单范围内走 ✓
+    func play_list(int li, int from) {
+        if li < 0 or li >= lists.len() { return }
+        QmList l = lists[li]
+        Array[string] nm = []
+        Array[string] loc = []
+        Array[string] tag = []
+        int target = -1
+        int i = 0
+        while i < l.tracks.len() {
+            string p = path_of_name(l.tracks[i])
+            if p != "" {
+                if i == from { target = nm.len() }
+                nm.add(l.tracks[i])
+                loc.add(p)
+                tag.add(l.tracks[i])
+            }
+            i = i + 1
+        }
+        if nm.len() == 0 {
+            if listHint != null { listHint.set_text("歌单里的歌都不在曲库里了（可能已被删除）") }
+            return
+        }
+        q.set_queue(nm, loc, tag, musicDir)
+        refresh_lib_names()                 // names 跟着换成歌单内容（曲库/播放列表页看到的就是这一队）
+        if target < 0 { target = 0 }
+        if not q.play_index(target) {
+            if listHint != null { listHint.set_text(q.err) }
+            return
+        }
+        show_toast("正在播放歌单「" + l.name + "」(" + _str(nm.len()) + " 首)")
+        show_page("play")
+        SDL3.markFrameRedraw()
+    }
+
+    // ---------------- 歌单列表页 ----------------
+    func build_lists() {
+        listsPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 8})
+        listsPage.add(SDL3.createLabel({text: "我的歌单", font_size: fs(22), text_color: cText}),
+                      {grow: 0, shrink: 0, basis: 32})
+        listsHint = SDL3.createLabel({text: "", font_size: fs(12), truncate: 1,
+            max_w: _float(pageW), text_color: cSub})
+        listsHint.set_text("共 " + _str(lists.len()) + " 个歌单 · 点一行打开 · 点右侧 × 删除")
+        listsPage.add(listsHint, {grow: 0, shrink: 0, basis: 20})
+
+        var crow = SDL3.createHBox({h: 44, pad_x: 0, pad_y: 0, spacing: 8})
+        listNameEdit = SDL3.createEdit({w: 200, h: 40, font_size: fs(14), radius: 8,
+            pad_x: 10.0, bg_color: cCard, text_color: cText,
+            border_color: cLine, placeholder: "新歌单名字"})
+        listNameEdit.on_enter(func() { create_list(listNameEdit.get_text()) })
+        var bNew = SDL3.createButton({text: "创建歌单", h: 40, font_size: fs(14),
+            bg_color: cAccent, text_color: cAccentText})
+        bNew.on_click(func() { create_list(listNameEdit.get_text()) })
+        crow.add(listNameEdit, {grow: 1, shrink: 1})
+        crow.add(bNew, {grow: 0, shrink: 0, basis: 96})
+        listsPage.add(crow, {grow: 0, shrink: 0, basis: 44, align: 3})
+
+        listsCanvas = SDL3.createCanvas({w: pageW, h: 400, pad: 0, border: false, border_w: 0})
+        listsCanvas.set_bg_color(#00000000)
+        listsCanvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            int rowH = 50
+            int n = lists.len()
+            int k = 0
+            while k < LIB_ROWS {
+                int idx = listsScroll + k
+                if idx >= n { break }
+                float y = oy + _float(k) * _float(rowH)
+                r.setColor(cBtn)
+                r.fillRoundedRect(ox, y + 2.0, cw, _float(rowH) - 4.0, 10.0)
+                if lrcFontMid.ok {
+                    r.drawText(lrcFontMid, lists[idx].name, ox + 16.0, y + 13.0, cText)
+                }
+                if lrcFontSmall.ok {
+                    string cnt = _str(lists[idx].tracks.len()) + " 首"
+                    var[float, float](tw, th) = lrcFontSmall.measureString(cnt)
+                    r.drawText(lrcFontSmall, cnt, ox + cw - 52.0 - tw, y + 16.0, cSub)
+                }
+                // 右侧：× 删除（第一次变成「删除?」，再点才真删）
+                if listDelArm == idx {
+                    r.setColor(cAccent)
+                    r.fillRoundedRect(ox + cw - 64.0, y + 9.0, 56.0, _float(rowH) - 18.0, 8.0)
+                    if lrcFontSmall.ok {
+                        r.drawTextCentered(lrcFontSmall, "删除?", ox + cw - 64.0, 56.0, y + 16.0, cAccentText)
+                    }
+                } else {
+                    float dx = ox + cw - 24.0
+                    float dy = y + _float(rowH) * 0.5
+                    ic_bar(r, dx - 5.0, dy - 5.0, dx + 5.0, dy + 5.0, 2.2, cSub)
+                    ic_bar(r, dx - 5.0, dy + 5.0, dx + 5.0, dy - 5.0, 2.2, cSub)
+                }
+                k = k + 1
+            }
+            if n == 0 and lrcFontSmall.ok {
+                r.drawTextCentered(lrcFontSmall, "还没有歌单 —— 上面输入名字，点「创建歌单」",
+                                   ox, cw, oy + ch * 0.35, cDim)
+            }
+            if n > LIB_ROWS {
+                string pt = "↑↓ " + _str(listsScroll / LIB_ROWS + 1) + "/" + _str((n + LIB_ROWS - 1) / LIB_ROWS)
+                if lrcFontSmall.ok { r.drawTextCentered(lrcFontSmall, pt, ox, cw, oy + ch - 18.0, cSub) }
+            }
+        })
+        listsCanvas.on_click(func(float cx, float cy, int btn) {
+            int row = _int(cy / 50.0)
+            int idx = listsScroll + row
+            if idx < 0 or idx >= lists.len() { return }
+            clear_toast()
+            if cx > listsCanvas.get_w() - 48.0 {
+                if listDelArm == idx {
+                    listDelArm = -1
+                    listDelTicks = 0
+                    delete_list(idx)
+                } else {
+                    listDelArm = idx
+                    listDelTicks = 40
+                    listsHint.set_text("再点一次右侧确认删除「" + lists[idx].name + "」")
+                    SDL3.markFrameRedraw()
+                }
+                return
+            }
+            curList = idx
+            plScroll = 0
+            build_list_detail()
+            show_page("listdetail")
+        })
+        listsPage.add(listsCanvas, {grow: 1, shrink: 1, basis: 400})
+
+        var prow = SDL3.createHBox({h: 40, pad_x: 0, pad_y: 0, spacing: 8})
+        var bUp = SDL3.createButton({text: "上一页", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bUp.on_click(func() {
+            if listsScroll >= LIB_ROWS { listsScroll = listsScroll - LIB_ROWS }
+            SDL3.markFrameRedraw()
+        })
+        var bDown = SDL3.createButton({text: "下一页", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bDown.on_click(func() {
+            if listsScroll + LIB_ROWS < lists.len() { listsScroll = listsScroll + LIB_ROWS }
+            SDL3.markFrameRedraw()
+        })
+        prow.add(bUp, {grow: 1, shrink: 1})
+        prow.add(bDown, {grow: 1, shrink: 1})
+        listsPage.add(prow, {grow: 0, shrink: 0, basis: 40, align: 3})
+
+        var back = SDL3.createButton({text: "返回曲库", h: 44, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { show_page("lib") })
+        listsPage.add(back, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+    // ---------------- 歌单详情页 ----------------
+    func build_list_detail() {
+        listDetailPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 8})
+        string title = "歌单"
+        int total = 0
+        if curList >= 0 and curList < lists.len() {
+            title = lists[curList].name
+            total = lists[curList].tracks.len()
+        }
+        listDetailPage.add(SDL3.createLabel({text: title, font_size: fs(22), truncate: 1,
+            max_w: _float(pageW), text_color: cText}), {grow: 0, shrink: 0, basis: 32})
+        listHint = SDL3.createLabel({text: "共 " + _str(total) + " 首 · 点行从这首开始播 · 点右侧 × 移出歌单",
+            font_size: fs(12), truncate: 1, max_w: _float(pageW), text_color: cSub})
+        listDetailPage.add(listHint, {grow: 0, shrink: 0, basis: 20})
+
+        listCanvas = SDL3.createCanvas({w: pageW, h: 420, pad: 0, border: false, border_w: 0})
+        listCanvas.set_bg_color(#00000000)
+        listCanvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            int rowH = 50
+            int n = 0
+            if curList >= 0 and curList < lists.len() { n = lists[curList].tracks.len() }
+            int k = 0
+            while k < LIB_ROWS {
+                int idx = plScroll + k
+                if idx >= n { break }
+                float y = oy + _float(k) * _float(rowH)
+                string txt = lists[curList].tracks[idx]
+                bool cur = q.current_name() == txt or pl.strip_ext(dirs.basename(q.current_name())) == txt
+                int rowBg = cBtn
+                int rowFg = cText
+                if cur { rowBg = cCard; rowFg = cAccent }
+                r.setColor(rowBg)
+                r.fillRoundedRect(ox, y + 2.0, cw, _float(rowH) - 4.0, 10.0)
+                if lrcFontMid.ok {
+                    string show = txt
+                    float maxTw = cw - 56.0
+                    var[float, float](tw0, th0) = lrcFontMid.measureString(show)
+                    if tw0 > maxTw {
+                        if strings.len(show) > 36 { show = strings.slice(show, 0, 35) }
+                        while strings.len(show) > 1 {
+                            var[float, float](tw, th) = lrcFontMid.measureString(show + "…")
+                            if tw <= maxTw { break }
+                            show = strings.slice(show, 0, strings.len(show) - 2)
+                        }
+                        show = show + "…"
+                    }
+                    r.drawText(lrcFontMid, show, ox + 16.0, y + 13.0, rowFg)
+                }
+                float dx = ox + cw - 24.0
+                float dy = y + _float(rowH) * 0.5
+                ic_bar(r, dx - 5.0, dy - 5.0, dx + 5.0, dy + 5.0, 2.2, cSub)
+                ic_bar(r, dx - 5.0, dy + 5.0, dx + 5.0, dy - 5.0, 2.2, cSub)
+                k = k + 1
+            }
+            if n == 0 and lrcFontSmall.ok {
+                r.drawTextCentered(lrcFontSmall, "歌单还是空的 —— 点下面「添加歌曲」从曲库里挑",
+                                   ox, cw, oy + ch * 0.35, cDim)
+            }
+            if n > LIB_ROWS {
+                string pt = "↑↓ " + _str(plScroll / LIB_ROWS + 1) + "/" + _str((n + LIB_ROWS - 1) / LIB_ROWS)
+                if lrcFontSmall.ok { r.drawTextCentered(lrcFontSmall, pt, ox, cw, oy + ch - 18.0, cSub) }
+            }
+        })
+        listCanvas.on_click(func(float cx, float cy, int btn) {
+            if curList < 0 or curList >= lists.len() { return }
+            int n = lists[curList].tracks.len()
+            int row = _int(cy / 50.0)
+            int idx = plScroll + row
+            if idx < 0 or idx >= n { return }
+            clear_toast()
+            if cx > listCanvas.get_w() - 48.0 {
+                remove_from_list(curList, idx)
+                build_list_detail()
+                show_page("listdetail")
+                listHint.set_text("已从歌单移出 1 首")
+                SDL3.markFrameRedraw()
+                return
+            }
+            play_list(curList, idx)
+        })
+        listDetailPage.add(listCanvas, {grow: 1, shrink: 1, basis: 420})
+
+        var prow = SDL3.createHBox({h: 40, pad_x: 0, pad_y: 0, spacing: 8})
+        var bUp = SDL3.createButton({text: "上一页", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bUp.on_click(func() {
+            if plScroll >= LIB_ROWS { plScroll = plScroll - LIB_ROWS }
+            SDL3.markFrameRedraw()
+        })
+        var bDown = SDL3.createButton({text: "下一页", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bDown.on_click(func() {
+            int n = 0
+            if curList >= 0 and curList < lists.len() { n = lists[curList].tracks.len() }
+            if plScroll + LIB_ROWS < n { plScroll = plScroll + LIB_ROWS }
+            SDL3.markFrameRedraw()
+        })
+        prow.add(bUp, {grow: 1, shrink: 1})
+        prow.add(bDown, {grow: 1, shrink: 1})
+        listDetailPage.add(prow, {grow: 0, shrink: 0, basis: 40, align: 3})
+
+        var arow = SDL3.createHBox({h: 44, pad_x: 0, pad_y: 0, spacing: 8})
+        var bPlayAll = SDL3.createButton({text: "播放全部", h: 42, font_size: fs(14),
+            bg_color: cAccent, text_color: cAccentText})
+        bPlayAll.on_click(func() { play_list(curList, 0) })
+        var bAdd = SDL3.createButton({text: "添加歌曲", h: 42, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        bAdd.on_click(func() { pickScroll = 0; build_pick(); show_page("picksong") })
+        arow.add(bPlayAll, {grow: 1, shrink: 1})
+        arow.add(bAdd, {grow: 1, shrink: 1})
+        listDetailPage.add(arow, {grow: 0, shrink: 0, basis: 44, align: 3})
+
+        var back = SDL3.createButton({text: "返回歌单", h: 44, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { build_lists(); show_page("lists") })
+        listDetailPage.add(back, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+    // ---------------- 选歌加入歌单 ----------------
+    func build_pick() {
+        pickPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 8})
+        string title = "加入歌单"
+        if curList >= 0 and curList < lists.len() { title = "加入「" + lists[curList].name + "」" }
+        pickPage.add(SDL3.createLabel({text: title, font_size: fs(20), truncate: 1,
+            max_w: _float(pageW), text_color: cText}), {grow: 0, shrink: 0, basis: 32})
+        pickHint = SDL3.createLabel({text: "点一首歌加入歌单 · 带勾的已经加过了", font_size: fs(12),
+            truncate: 1, max_w: _float(pageW), text_color: cSub})
+        pickPage.add(pickHint, {grow: 0, shrink: 0, basis: 20})
+
+        pickCanvas = SDL3.createCanvas({w: pageW, h: 420, pad: 0, border: false, border_w: 0})
+        pickCanvas.set_bg_color(#00000000)
+        pickCanvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            int rowH = 50
+            int n = libAllNames.len()
+            int k = 0
+            while k < LIB_ROWS {
+                int idx = pickScroll + k
+                if idx >= n { break }
+                float y = oy + _float(k) * _float(rowH)
+                string txt = libAllNames[idx]
+                bool inList = false
+                if curList >= 0 and curList < lists.len() {
+                    inList = idx_in(lists[curList].tracks, txt) >= 0
+                }
+                int rowBg = cBtn
+                if inList { rowBg = cCard }
+                r.setColor(rowBg)
+                r.fillRoundedRect(ox, y + 2.0, cw, _float(rowH) - 4.0, 10.0)
+                if inList {
+                    // 左侧勾：已在歌单里
+                    r.setColor(cAccent)
+                    r.fillRoundedRect(ox + 12.0, y + 14.0, 22.0, 22.0, 6.0)
+                    ic_bar(r, ox + 17.5, y + 25.0, ox + 21.5, y + 29.5, 2.4, cAccentText)
+                    ic_bar(r, ox + 21.5, y + 29.5, ox + 28.5, y + 21.0, 2.4, cAccentText)
+                } else {
+                    r.setColor(cSub)
+                    r.fillRoundedRect(ox + 12.0, y + 14.0, 22.0, 22.0, 6.0)
+                    r.setColor(rowBg)
+                    r.fillRoundedRect(ox + 13.8, y + 15.8, 18.4, 18.4, 4.5)
+                }
+                if lrcFontMid.ok {
+                    string show = txt
+                    float maxTw = cw - 58.0
+                    var[float, float](tw0, th0) = lrcFontMid.measureString(show)
+                    if tw0 > maxTw {
+                        if strings.len(show) > 36 { show = strings.slice(show, 0, 35) }
+                        while strings.len(show) > 1 {
+                            var[float, float](tw, th) = lrcFontMid.measureString(show + "…")
+                            if tw <= maxTw { break }
+                            show = strings.slice(show, 0, strings.len(show) - 2)
+                        }
+                        show = show + "…"
+                    }
+                    int fg = cText
+                    if inList { fg = cAccent }
+                    r.drawText(lrcFontMid, show, ox + 46.0, y + 13.0, fg)
+                }
+                k = k + 1
+            }
+            if n == 0 and lrcFontSmall.ok {
+                r.drawTextCentered(lrcFontSmall, "曲库是空的，先扫目录或找歌下载",
+                                   ox, cw, oy + ch * 0.35, cDim)
+            }
+            if n > LIB_ROWS {
+                string pt = "↑↓ " + _str(pickScroll / LIB_ROWS + 1) + "/" + _str((n + LIB_ROWS - 1) / LIB_ROWS)
+                if lrcFontSmall.ok { r.drawTextCentered(lrcFontSmall, pt, ox, cw, oy + ch - 18.0, cSub) }
+            }
+        })
+        pickCanvas.on_click(func(float cx, float cy, int btn) {
+            int row = _int(cy / 50.0)
+            int idx = pickScroll + row
+            if idx < 0 or idx >= libAllNames.len() { return }
+            if curList < 0 or curList >= lists.len() { return }
+            string nm = libAllNames[idx]
+            clear_toast()
+            if idx_in(lists[curList].tracks, nm) >= 0 {
+                pickHint.set_text("「" + nm + "」已经在歌单里了")
+            } else {
+                add_to_list(curList, nm)
+                pickHint.set_text("已加入「" + nm + "」· 共 " + _str(lists[curList].tracks.len()) + " 首")
+            }
+            SDL3.markFrameRedraw()
+        })
+        pickPage.add(pickCanvas, {grow: 1, shrink: 1, basis: 420})
+
+        var prow = SDL3.createHBox({h: 40, pad_x: 0, pad_y: 0, spacing: 8})
+        var bUp = SDL3.createButton({text: "上一页", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bUp.on_click(func() {
+            if pickScroll >= LIB_ROWS { pickScroll = pickScroll - LIB_ROWS }
+            SDL3.markFrameRedraw()
+        })
+        var bDown = SDL3.createButton({text: "下一页", h: 38, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bDown.on_click(func() {
+            if pickScroll + LIB_ROWS < libAllNames.len() { pickScroll = pickScroll + LIB_ROWS }
+            SDL3.markFrameRedraw()
+        })
+        prow.add(bUp, {grow: 1, shrink: 1})
+        prow.add(bDown, {grow: 1, shrink: 1})
+        pickPage.add(prow, {grow: 0, shrink: 0, basis: 40, align: 3})
+
+        var back = SDL3.createButton({text: "返回歌单", h: 44, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { build_list_detail(); show_page("listdetail") })
+        pickPage.add(back, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+
+
+
+    // ---------------- 存储清理（回收站 / 缓存）----------------
+    //   删歌只是把文件挪进 music/.qm_trash，从来没人释放 ⇒ 现在按"最多 200MB + 只留 7 天"自动清；
+    //   缓存目录里的半截下载（qmnet_*）与封面缓存（qmcover_*）也按龄清掉。
+    //   ⚠ 私有目录 /data/data/<pkg> 在真机上 run-as / adb root / su 都进不去 ⇒ 只能应用内自己看数、自己清 ✓
+    func store_trash_dir(): string {
+        if musicDir == "" { return "" }
+        return dirs.join(musicDir, ".qm_trash")
+    }
+
+    // 人读体积：不足 1MB 给 KB，其余给一位小数的 MB/GB
+    func fmt_bytes(int b): string {
+        if b < 0 { b = 0 }
+        if b < 1024 { return _str(b) + " B" }
+        if b < 1048576 { return _str(b / 1024) + " KB" }
+        if b < 1073741824 {
+            int whole = b / 1048576
+            int frac = (b % 1048576) * 10 / 1048576
+            return _str(whole) + "." + _str(frac) + " MB"
+        }
+        int whole2 = b / 1073741824
+        int frac2 = (b % 1073741824) * 10 / 1073741824
+        return _str(whole2) + "." + _str(frac2) + " GB"
+    }
+
+    // 递归算一个目录的体积（回收站里如果出现子目录也能算准）
+    func dir_size(string p): int {
+        if not dirs.exists(p) { return 0 }
+        int total = 0
+        var names = dirs.listdir(p)
+        for names to nm {
+            string q = dirs.join(p, _str(nm))
+            var st = dirs.stat(q)
+            if st.is_dir { total = total + dir_size(q) }
+            else if st.exists { total = total + st.size }
+        }
+        return total
+    }
+
+    // 统计回收站与缓存（只统计、不删）
+    func scan_storage() {
+        trashBytes = 0
+        trashCount = 0
+        cacheBytes = 0
+        cacheCount = 0
+        string t = store_trash_dir()
+        if t != "" and dirs.exists(t) {
+            var names = dirs.listdir(t)
+            for names to nm {
+                string p = dirs.join(t, _str(nm))
+                var st = dirs.stat(p)
+                if not st.exists { continue }
+                if st.is_dir { trashBytes = trashBytes + dir_size(p); trashCount = trashCount + 1 }
+                else if st.is_file { trashBytes = trashBytes + st.size; trashCount = trashCount + 1 }
+            }
+        }
+        string c = _tmpdir()
+        if dirs.exists(c) {
+            var cn = dirs.listdir(c)
+            for cn to nm {
+                string s = _str(nm)
+                if not (s.starts_with("qmcover_") or s.starts_with("qmnet_")) { continue }
+                var st = dirs.stat(dirs.join(c, s))
+                if st.exists and st.is_file {
+                    cacheBytes = cacheBytes + st.size
+                    cacheCount = cacheCount + 1
+                }
+            }
+        }
+    }
+
+    // 回收站：超过 7 天的先删；还超 200MB 就从最旧的继续删
+    func trim_trash(): int {
+        string t = store_trash_dir()
+        if t == "" or not dirs.exists(t) { return 0 }
+        Array[string] ns = []
+        Array[int] szs = []
+        Array[int] mts = []
+        var names = dirs.listdir(t)
+        for names to nm {
+            string s = _str(nm)
+            string p = dirs.join(t, s)
+            var st = dirs.stat(p)
+            if not st.exists { continue }
+            if st.is_dir {
+                ns.add(s)
+                szs.add(dir_size(p))
+                mts.add(st.mtime)
+            } else if st.is_file {
+                ns.add(s)
+                szs.add(st.size)
+                mts.add(st.mtime)
+            }
+        }
+        int n = ns.len()
+        if n == 0 { return 0 }
+        // 按 mtime 升序（回收站条目通常几十个，插入排序够用）
+        int i = 1
+        while i < n {
+            string cn = ns[i]
+            int csz = szs[i]
+            int cmt = mts[i]
+            int j = i - 1
+            while j >= 0 and mts[j] > cmt {
+                ns[j + 1] = ns[j]
+                szs[j + 1] = szs[j]
+                mts[j + 1] = mts[j]
+                j = j - 1
+            }
+            ns[j + 1] = cn
+            szs[j + 1] = csz
+            mts[j + 1] = cmt
+            i = i + 1
+        }
+        int total = 0
+        i = 0
+        while i < n {
+            total = total + szs[i]
+            i = i + 1
+        }
+        int now = times.now()
+        int freed = 0
+        i = 0
+        while i < n {
+            bool tooOld = false
+            if mts[i] > 0 and now - mts[i] > TRASH_MAX_AGE { tooOld = true }
+            bool tooBig = (total - freed) > TRASH_MAX_BYTES
+            if tooOld or tooBig {
+                if dirs.delete(dirs.join(t, ns[i])) { freed = freed + szs[i] }
+            }
+            i = i + 1
+        }
+        return freed
+    }
+
+    // 缓存：qmnet_*（下载临时/半截）超 1 小时清掉；qmcover_*（封面）超 7 天清掉
+    func trim_cache(): int {
+        string c = _tmpdir()
+        if not dirs.exists(c) { return 0 }
+        int now = times.now()
+        int freed = 0
+        var names = dirs.listdir(c)
+        for names to nm {
+            string s = _str(nm)
+            bool isNet = s.starts_with("qmnet_")
+            bool isCover = s.starts_with("qmcover_")
+            if not isNet and not isCover { continue }
+            string p = dirs.join(c, s)
+            var st = dirs.stat(p)
+            if not st.exists or not st.is_file { continue }
+            int limit = COVER_MAX_AGE
+            if isNet { limit = TEMP_MAX_AGE }
+            bool old = false
+            if st.mtime <= 0 { old = true }
+            else if now - st.mtime > limit { old = true }
+            if old {
+                if dirs.delete(p) { freed = freed + st.size }
+            }
+        }
+        return freed
+    }
+
+    // 下载残留：0 字节文件（必然是坏文件）、没有对应音频的封面/歌词/半截文件
+    //   ⚠ 先建"音频名（小写、去扩展名）"索引再判断 —— 大写的 .MP3 也不能把它的封面误删 ✗
+    func trim_junk(): int {
+        if musicDir == "" or not dirs.exists(musicDir) { return 0 }
+        var all = dirs.listdir(musicDir)
+        Array[string] audioBases = []
+        for all to nm {
+            string low0 = strings.to_lower(_str(nm))
+            bool isAudio = low0.ends_with(".mp3") or low0.ends_with(".flac") or low0.ends_with(".wav")
+            isAudio = isAudio or low0.ends_with(".ogg") or low0.ends_with(".m4a") or low0.ends_with(".aac")
+            if isAudio { audioBases.add(pl.strip_ext(low0)) }
+        }
+        int freed = 0
+        for all to nm {
+            string s = _str(nm)
+            string p = dirs.join(musicDir, s)
+            var st = dirs.stat(p)
+            if not st.exists or not st.is_file { continue }
+            if st.size == 0 {
+                if dirs.delete(p) { freed = freed + 1 }
+                continue
+            }
+            string low = strings.to_lower(s)
+            bool isSide = low.ends_with(".jpg") or low.ends_with(".png") or low.ends_with(".lrc")
+            isSide = isSide or low.ends_with(".lrcx") or low.ends_with(".tmp") or low.ends_with(".part")
+            if not isSide { continue }
+            if idx_in(audioBases, pl.strip_ext(low)) < 0 {
+                if dirs.delete(p) { freed = freed + st.size }
+            }
+        }
+        // Java 侧 media_paths.txt 写一半留下的 .tmp
+        string mt = dirs.join(dirs.script_dir(), "media_paths.tmp")
+        if files.exists(mt) { dirs.delete(mt) }
+        return freed
+    }
+
+    // 一次性跑完三条清理；返回释放字节数（announce=true 时写日志）
+    func storage_cleanup(bool announce): int {
+        int a = trim_trash()
+        int b = trim_cache()
+        int c = trim_junk()
+        freedBytes = a + b + c
+        scan_storage()
+        if announce {
+            print("[QMSTORE] trash=" + _str(trashBytes) + "/" + _str(trashCount) + " cache=" + _str(cacheBytes)
+                  + "/" + _str(cacheCount) + " freed=" + _str(freedBytes))
+        }
+        return freedBytes
+    }
+
+    // 清空回收站（手动入口；两步确认在页面上做）
+    func empty_trash(): int {
+        string t = store_trash_dir()
+        if t == "" or not dirs.exists(t) { return 0 }
+        int freed = 0
+        var names = dirs.listdir(t)
+        for names to nm {
+            string p = dirs.join(t, _str(nm))
+            var st = dirs.stat(p)
+            int sz = st.size
+            if st.is_dir { sz = dir_size(p) }
+            if dirs.delete(p) { freed = freed + sz }
+        }
+        print("[QMSTORE] empty trash freed=" + _str(freed))
+        return freed
+    }
+
+    // ---------------- 存储与回收站页 ----------------
+    func build_store() {
+        scan_storage()
+        storePage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 10})
+        storePage.add(SDL3.createLabel({text: "存储与回收站", font_size: fs(22), text_color: cText}),
+                      {grow: 0, shrink: 0, basis: 32})
+        storeHint = SDL3.createLabel({text: "", font_size: fs(12), truncate: 1,
+            max_w: _float(pageW), text_color: cSub})
+        storeHint.set_text("删歌只是挪进回收站，这里负责真正释放空间")
+        storePage.add(storeHint, {grow: 0, shrink: 0, basis: 20})
+
+        storeTrashLbl = SDL3.createLabel({text: "", font_size: fs(14), max_w: _float(pageW), text_color: cText})
+        storeTrashLbl.set_text("回收站：" + _str(trashCount) + " 个文件 · " + fmt_bytes(trashBytes))
+        storePage.add(storeTrashLbl, {grow: 0, shrink: 0, basis: 24})
+
+        storeCacheLbl = SDL3.createLabel({text: "", font_size: fs(14), max_w: _float(pageW), text_color: cText})
+        storeCacheLbl.set_text("缓存（临时/封面）：" + _str(cacheCount) + " 个文件 · " + fmt_bytes(cacheBytes))
+        storePage.add(storeCacheLbl, {grow: 0, shrink: 0, basis: 24})
+
+        // 规则说明：拆成三行短文案（Label 的 wrap 在这里会横向截断，不如直接分行稳当）
+        var rule1 = SDL3.createLabel({text: "自动清理：回收站最多留 200MB，且只留最近 7 天",
+            font_size: fs(12), truncate: 1, max_w: _float(pageW), text_color: cSub})
+        storePage.add(rule1, {grow: 0, shrink: 0, basis: 18})
+        var rule2 = SDL3.createLabel({text: "下载半截/临时文件超 1 小时、封面缓存超 7 天自动清",
+            font_size: fs(12), truncate: 1, max_w: _float(pageW), text_color: cSub})
+        storePage.add(rule2, {grow: 0, shrink: 0, basis: 18})
+        var rule3 = SDL3.createLabel({text: "每次打开青檬会自动跑一次，也可以点下面手动清",
+            font_size: fs(12), truncate: 1, max_w: _float(pageW), text_color: cSub})
+        storePage.add(rule3, {grow: 0, shrink: 0, basis: 18})
+
+        var bClean = SDL3.createButton({text: "立即清理", h: 48, font_size: fs(15),
+            bg_color: cAccent, text_color: cAccentText})
+        bClean.on_click(func() {
+            int freed = storage_cleanup(true)
+            build_store()
+            show_page("store")
+            storeHint.set_text("已清理，释放 " + fmt_bytes(freed))
+            SDL3.markFrameRedraw()
+        })
+        storePage.add(bClean, {grow: 0, shrink: 0, basis: 48, align: 3})
+
+        storeEmptyBtn = SDL3.createButton({text: "清空回收站", h: 48, font_size: fs(15),
+            bg_color: cBtn, text_color: cText})
+        storeEmptyBtn.on_click(func() {
+            if not emptyArmed {
+                emptyArmed = true
+                emptyTicks = 40
+                storeEmptyBtn.set_text("再点一次清空回收站")
+                storeHint.set_text("清空后这批歌就找不回来了（撤销删除也失效）")
+                SDL3.markFrameRedraw()
+                return
+            }
+            emptyArmed = false
+            emptyTicks = 0
+            int freed = empty_trash()
+            undoPath = ""
+            scan_storage()
+            build_store()
+            show_page("store")
+            storeHint.set_text("回收站已清空，释放 " + fmt_bytes(freed))
+            SDL3.markFrameRedraw()
+        })
+        storePage.add(storeEmptyBtn, {grow: 0, shrink: 0, basis: 48, align: 3})
+
+        var pad = SDL3.createCanvas({w: 10, h: 10, pad: 0, border: false, border_w: 0})
+        pad.set_bg_color(#00000000)
+        storePage.add(pad, {grow: 1, shrink: 1})
+
+        var back = SDL3.createButton({text: "返回设置", h: 44, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { show_page("settings") })
+        storePage.add(back, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+    // ---------------- 歌词页（纯文本 .lrc，当前句居中，上下句淡出）----------------
+    func build_lrc() {
+        lrcPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 10})
+        lrcPage.add(SDL3.createLabel({text: "歌词", font_size: fs(22), text_color: cText}),
+                    {grow: 0, shrink: 0, basis: 32})
+        lrcFontBig = SDL3.createFontAuto(fs(22.0))
+        lrcFontMid = SDL3.createFontAuto(fs(17.0))
+        lrcFontSmall = SDL3.createFontAuto(fs(14.0))
+        lrcCanvas = SDL3.createCanvas({w: pageW, h: 560, pad: 0, border: false, border_w: 0})
+        lrcCanvas.set_bg_color(#00000000)
+        lrcCanvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            int n = q.lyric_count()
+            if n == 0 {
+                if lrcFontMid.ok {
+                    r.drawTextCentered(lrcFontMid, "这首没有歌词", ox, cw, oy + ch * 0.45, cSub)
+                }
+                return
+            }
+            int cur = q.lyric_index()
+            if cur < 0 { cur = 0 }
+            int k = -2
+            while k <= 2 {
+                int idx = cur + k
+                if idx >= 0 and idx < n {
+                    string line = q.lyric_text_at(idx)
+                    float y = oy + ch * 0.5 - 30.0 + _float(k) * 56.0
+                    if k == 0 {
+                        if lrcFontBig.ok { r.drawTextCentered(lrcFontBig, line, ox, cw, y, cText) }
+                    } else if k == -1 or k == 1 {
+                        if lrcFontMid.ok { r.drawTextCentered(lrcFontMid, line, ox, cw, y, cSub) }
+                    } else {
+                        if lrcFontSmall.ok { r.drawTextCentered(lrcFontSmall, line, ox, cw, y, cDim) }
+                    }
+                }
+                k = k + 1
+            }
+        })
+        lrcPage.add(lrcCanvas, {grow: 1, shrink: 1, basis: 560})
+        var back = SDL3.createButton({text: "返回播放", h: 44, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { show_page("play") })
+        lrcPage.add(back, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+    // ---------------- 找歌页（酷我单音源：输入关键词 → 搜索 → 点结果下载并播放）----------------
+    func build_find() {
+        findPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 10})
+        findPage.add(SDL3.createLabel({text: "找歌", font_size: fs(22), text_color: cText}),
+                     {grow: 0, shrink: 0, basis: 32})
+
+        var srow = SDL3.createHBox({h: 46, pad_x: 0, pad_y: 0, spacing: 8})
+        findEdit = SDL3.createEdit({w: 240, h: 42, font_size: fs(15), radius: 8,
+            pad_x: 12.0, bg_color: cCard, text_color: cText,
+            border_color: cLine, placeholder: "输入歌名或歌手"})
+        findEdit.on_enter(func() { start_search() })
+        findGo = SDL3.createButton({text: "搜索", h: 42, font_size: fs(15), bg_color: cAccent, text_color: cAccentText})
+        findGo.on_click(func() { start_search() })
+        srow.add(findEdit, {grow: 1, shrink: 1})
+        srow.add(findGo, {grow: 0, shrink: 0, basis: 84})
+        findPage.add(srow, {grow: 0, shrink: 0, basis: 46, align: 3})
+
+        findHint = SDL3.createLabel({text: "输入歌名或歌手，搜到后勾选加入播放列表", font_size: fs(12), truncate: 1, max_w: _float(pageW), text_color: cSub})
+        findPage.add(findHint, {grow: 0, shrink: 0, basis: 22})
+
+        // 搜索结果自绘多选列表：点整行切换勾选（可多选），底部按钮批量加入播放列表
+        findCanvas = SDL3.createCanvas({w: pageW, h: 420, pad: 0, border: false, border_w: 0})
+        findCanvas.set_bg_color(#00000000)
+        findCanvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            int rowH = 50
+            int first = findScroll
+            int n = found.len()
+            int k = 0
+            while k < 8 {
+                int idx = first + k
+                if idx >= n { break }
+                float y = oy + _float(k) * _float(rowH)
+                bool sel = false
+                int si = 0
+                while si < findSel.len() {
+                    if findSel[si] == idx { sel = true }
+                    si = si + 1
+                }
+                int rowBg = cBtn
+                int rowFg = cText
+                if sel { rowBg = cCard; rowFg = cAccent }
+                r.setColor(rowBg)
+                r.fillRoundedRect(ox, y + 2.0, cw, _float(rowH) - 4.0, 10.0)
+                // 勾选框：选中 = 主色实心 + 白勾；未选 = 细边空心
+                float bx = ox + 12.0
+                float by = y + 14.0
+                if sel {
+                    r.setColor(cAccent)
+                    r.fillRoundedRect(bx, by, 22.0, 22.0, 6.0)
+                    ic_bar(r, bx + 5.5, by + 11.0, bx + 9.5, by + 15.5, 2.4, cAccentText)
+                    ic_bar(r, bx + 9.5, by + 15.5, bx + 16.5, by + 7.0, 2.4, cAccentText)
+                } else {
+                    r.setColor(cSub)
+                    r.fillRoundedRect(bx, by, 22.0, 22.0, 6.0)
+                    r.setColor(rowBg)
+                    r.fillRoundedRect(bx + 1.8, by +1.8, 18.4, 18.4, 4.5)
+                }
+                kw.Song s = found[idx] as kw.Song
+                string txt = s.name + " · " + s.artist
+                if lrcFontMid.ok {
+                    float maxTw = cw - 58.0
+                    var[float, float](tw0, th0) = lrcFontMid.measureString(txt)
+                    if tw0 > maxTw {
+                        if strings.len(txt) > 30 { txt = strings.slice(txt, 0, 29) }
+                        while strings.len(txt) > 1 {
+                            var[float, float](tw, th) = lrcFontMid.measureString(txt + "…")
+                            if tw <= maxTw { break }
+                            txt = strings.slice(txt, 0, strings.len(txt) - 2)
+                        }
+                        txt = txt + "…"
+                    }
+                    r.drawText(lrcFontMid, txt, ox + 44.0, y + 13.0, rowFg)
+                }
+                k = k + 1
+            }
+            if n == 0 {
+                if lrcFontSmall.ok {
+                    r.drawTextCentered(lrcFontSmall, "搜到结果后点一行勾选，可多选", ox, cw, oy + ch * 0.42, cDim)
+                }
+            } else {
+                string pageTxt = "第 " + _str(findScroll / 8 + 1) + "/" + _str((n + 7) / 8) + " 页 · 已选 " + _str(findSel.len()) + " 首"
+                if lrcFontSmall.ok { r.drawTextCentered(lrcFontSmall, pageTxt, ox, cw, oy + ch - 18.0, cSub) }
+            }
+        })
+        findCanvas.on_click(func(float cx, float cy, int btn) {
+            int row = _int(cy / 50.0)
+            int idx = findScroll + row
+            if idx < 0 or idx >= found.len() { return }
+            int pos = -1
+            int i = 0
+            while i < findSel.len() {
+                if findSel[i] == idx { pos = i }
+                i = i + 1
+            }
+            if pos >= 0 { findSel.remove(pos) } else { findSel.add(idx) }
+            update_find_buttons()
+            SDL3.markFrameRedraw()
+        })
+        findPage.add(findCanvas, {grow: 1, shrink: 1, basis: 420})
+
+        var arow = SDL3.createHBox({h: 44, pad_x: 0, pad_y: 0, spacing: 10})
+        findSelAll = SDL3.createButton({text: "全选", h: 40, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        findSelAll.on_click(func() { toggle_find_all() })
+        findAdd = SDL3.createButton({text: "加入播放列表（0）", h: 40, font_size: fs(14), bg_color: cAccent, text_color: cAccentText})
+        findAdd.on_click(func() { add_selected_to_playlist() })
+        arow.add(findSelAll, {grow: 0, shrink: 0, basis: 92})
+        arow.add(findAdd, {grow: 1, shrink: 1})
+        findPage.add(arow, {grow: 0, shrink: 0, basis: 44, align: 3})
+
+        // 结果翻页（每页 8 行；与队列面板同款翻页按钮）
+        var prow = SDL3.createHBox({h: 44, pad_x: 0, pad_y: 0, spacing: 10})
+        var bPUp = SDL3.createButton({text: "上一页", h: 40, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bPUp.on_click(func() {
+            if findScroll >= 8 { findScroll = findScroll - 8 }
+            SDL3.markFrameRedraw()
+        })
+        var bPDown = SDL3.createButton({text: "下一页", h: 40, font_size: fs(13), bg_color: cBtn, text_color: cText})
+        bPDown.on_click(func() {
+            if findScroll + 8 < found.len() { findScroll = findScroll + 8 }
+            SDL3.markFrameRedraw()
+        })
+        prow.add(bPUp, {grow: 1, shrink: 1})
+        prow.add(bPDown, {grow: 1, shrink: 1})
+        findPage.add(prow, {grow: 0, shrink: 0, basis: 44, align: 3})
+
+        var frow = SDL3.createHBox({h: 44, pad_x: 0, pad_y: 0, spacing: 10})
+        var back = SDL3.createButton({text: "返回播放", h: 40, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { show_page("play") })
+        findMore = SDL3.createButton({text: "加载更多", h: 40, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        findMore.on_click(func() { start_more() })
+        frow.add(back, {grow: 1, shrink: 1})
+        frow.add(findMore, {grow: 0, shrink: 0, basis: 108})
+        findPage.add(frow, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+    // ---------------- 设置页 ----------------
+    func build_settings() {
+        settingsPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 10})
+        settingsPage.add(SDL3.createLabel({text: "设置", font_size: fs(22), text_color: cText}),
+                         {grow: 0, shrink: 0, basis: 32})
+
+        sleepSettingLbl = SDL3.createButton({text: "定时关闭 · " + sleep_label(), h: 48,
+            font_size: fs(15), bg_color: cBtn, text_color: cText})
+        sleepSettingLbl.on_click(func() { build_sleep(); show_page("sleep") })
+        settingsPage.add(sleepSettingLbl, {grow: 0, shrink: 0, basis: 48, align: 3})
+
+        string autoTxt = "打开应用时自动播放：关"
+        if autoplayOnStart { autoTxt = "打开应用时自动播放：开" }
+        var btnAuto = SDL3.createButton({text: autoTxt, h: 48,
+            font_size: fs(15), bg_color: cBtn, text_color: cText})
+        btnAuto.on_click(func() {
+            autoplayOnStart = not autoplayOnStart
+            save_settings()
+            build_settings()
+            show_page("settings")
+        })
+        settingsPage.add(btnAuto, {grow: 0, shrink: 0, basis: 48, align: 3})
+
+        string darkTxt = "深色模式：关"
+        if darkMode { darkTxt = "深色模式：开" }
+        var btnDark = SDL3.createButton({text: darkTxt, h: 48,
+            font_size: fs(15), bg_color: cBtn, text_color: cText})
+        btnDark.on_click(func() {
+            darkMode = not darkMode
+            apply_theme()
+            save_settings()
+            emit_theme_state()
+            rebuild_pages()
+            show_page("settings")
+        })
+        settingsPage.add(btnDark, {grow: 0, shrink: 0, basis: 48, align: 3})
+
+        string fontTxt = "字体大小：标准"
+        if fontScale == 0 { fontTxt = "字体大小：小" }
+        if fontScale == 2 { fontTxt = "字体大小：大" }
+        var btnFont = SDL3.createButton({text: fontTxt, h: 48,
+            font_size: fs(15), bg_color: cBtn, text_color: cText})
+        btnFont.on_click(func() {
+            fontScale = fontScale + 1
+            if fontScale > 2 { fontScale = 0 }
+            save_settings()
+            rebuild_pages()
+            show_page("settings")
+        })
+        settingsPage.add(btnFont, {grow: 0, shrink: 0, basis: 48, align: 3})
+
+        var btnStore = SDL3.createButton({text: "存储与回收站", h: 48,
+            font_size: fs(15), bg_color: cBtn, text_color: cText})
+        btnStore.on_click(func() { build_store(); show_page("store") })
+        settingsPage.add(btnStore, {grow: 0, shrink: 0, basis: 48, align: 3})
+
+        var btnAbout = SDL3.createButton({text: "关于青檬", h: 48,
+            font_size: fs(15), bg_color: cBtn, text_color: cText})
+        btnAbout.on_click(func() { show_page("about") })
+        settingsPage.add(btnAbout, {grow: 0, shrink: 0, basis: 48, align: 3})
+
+        var pad = SDL3.createCanvas({w: 10, h: 10, pad: 0, border: false, border_w: 0})
+        pad.set_bg_color(#00000000)
+        settingsPage.add(pad, {grow: 1, shrink: 1})
+
+        settingsPage.add(SDL3.createLabel({text: "青檬 v0.1.0 · 极简本地播放器", font_size: fs(12),
+            truncate: 1, max_w: _float(pageW), text_color: cSub}), {grow: 0, shrink: 0, basis: 20})
+        var back = SDL3.createButton({text: "返回播放", h: 44, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { show_page("play") })
+        settingsPage.add(back, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+    // ---------------- 定时关闭页（参考汽水音乐：分钟档 + 自定义 + 听完当前首）----------------
+    func sleep_label(): string {
+        if sleepAfterTrack { return "听完当前首后停止" }
+        if sleepMinutes == -1 { return _str(sleepCustomMin) + "分钟" }
+        if sleepMinutes > 0 { return _str(sleepMinutes) + "分钟" }
+        return "关闭"
+    }
+
+    func set_sleep(int mins) {
+        sleepMinutes = mins
+        sleepAfterTrack = false
+        armedTrack = ""
+        sleepShownMin = -1
+        if mins <= 0 {
+            sleepUntilMs = 0.0
+        } else {
+            int m = mins
+            if mins == -1 { m = sleepCustomMin }
+            if m < 1 { m = 1 }
+            sleepUntilMs = times.ms() + _float(m) * 60000.0     // 真实时间到期 ✓
+        }
+        build_sleep()
+        show_page("sleep")
+        if sleepSettingLbl != null { sleepSettingLbl.set_text("定时关闭 · " + sleep_label()) }
+    }
+
+    func set_sleep_after_track() {
+        if sleepAfterTrack {
+            sleepAfterTrack = false
+            armedTrack = ""
+            sleepMinutes = 0
+            sleepUntilMs = 0.0
+        } else {
+            sleepAfterTrack = true
+            sleepMinutes = 0
+            sleepUntilMs = 0.0
+            armedTrack = q.current()
+        }
+        build_sleep()
+        show_page("sleep")
+        if sleepSettingLbl != null { sleepSettingLbl.set_text("定时关闭 · " + sleep_label()) }
+    }
+
+    func build_sleep() {
+        sleepPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 8})
+        sleepPage.add(SDL3.createLabel({text: "定时关闭", font_size: fs(22), text_color: cText}),
+                      {grow: 0, shrink: 0, basis: 32})
+
+        Array[int] opts = []
+        opts.add(0)
+        opts.add(10)
+        opts.add(20)
+        opts.add(30)
+        opts.add(60)
+        opts.add(90)
+        opts.add(-1)
+        int i = 0
+        while i < opts.len() {
+            int m = opts[i]
+            string txt = "关闭"
+            if m == -1 { txt = "自定义时间" }
+            if m > 0 { txt = _str(m) + "分钟" }
+            if (not sleepAfterTrack) and sleepMinutes == m { txt = "✓  " + txt }
+            var b = SDL3.createButton({text: txt, h: 46, font_size: fs(15),
+                bg_color: cBtn, text_color: cText})
+            int picked = m
+            b.on_click(func() {
+                if picked == -1 {
+                    sleepEdit.set_text(_str(sleepCustomMin))
+                    SDL3.markFrameRedraw()
+                } else {
+                    set_sleep(picked)
+                }
+            })
+            sleepPage.add(b, {grow: 0, shrink: 0, basis: 46, align: 3})
+            i = i + 1
+        }
+
+        sleepEdit = SDL3.createEdit({w: 200, h: 40, font_size: fs(15), radius: 8,
+            pad_x: 10.0, bg_color: cCard, text_color: cText,
+            border_color: cLine, placeholder: "分钟数"})
+        sleepEdit.set_text(_str(sleepCustomMin))
+        var crow = SDL3.createHBox({h: 44, pad_x: 0, pad_y: 0, spacing: 8})
+        var btnSet = SDL3.createButton({text: "设定", h: 40, font_size: fs(14),
+            bg_color: cAccent, text_color: cAccentText})
+        btnSet.on_click(func() {
+            int v = _int(strings.trim(sleepEdit.get_text()))
+            if v < 1 { v = 1 }
+            if v > 240 { v = 240 }
+            sleepCustomMin = v
+            set_sleep(-1)
+        })
+        crow.add(sleepEdit, {grow: 1, shrink: 1})
+        crow.add(btnSet, {grow: 0, shrink: 0, basis: 76})
+        sleepPage.add(crow, {grow: 0, shrink: 0, basis: 44, align: 3})
+
+        string trig = "听完整首歌后停止：关"
+        if sleepAfterTrack { trig = "✓  听完整首歌后停止：开" }
+        var btnTrig = SDL3.createButton({text: trig, h: 46, font_size: fs(15),
+            bg_color: cBtn, text_color: cText})
+        btnTrig.on_click(func() { set_sleep_after_track() })
+        sleepPage.add(btnTrig, {grow: 0, shrink: 0, basis: 46, align: 3})
+
+        sleepHint = SDL3.createLabel({text: "", font_size: fs(12), truncate: 1,
+            max_w: _float(pageW), text_color: cSub})
+        sleepPage.add(sleepHint, {grow: 0, shrink: 0, basis: 20})
+        if sleepAfterTrack {
+            sleepHint.set_text("当前这首播完后自动停止")
+        } else if sleepUntilMs > 0.0 {
+            float leftMin = (sleepUntilMs - times.ms()) / 60000.0
+            int rm = _int(leftMin + 0.999)          // 向上取整（还有 0.2 分钟也显示 1 分钟 ✓）
+            if rm < 1 { rm = 1 }
+            sleepShownMin = rm
+            sleepHint.set_text("剩余约 " + _str(rm) + " 分钟")
+        } else {
+            sleepHint.set_text("未设置定时关闭")
+        }
+
+        var pad = SDL3.createCanvas({w: 10, h: 10, pad: 0, border: false, border_w: 0})
+        pad.set_bg_color(#00000000)
+        sleepPage.add(pad, {grow: 1, shrink: 1})
+        var back = SDL3.createButton({text: "返回设置", h: 44, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { show_page("settings") })
+        sleepPage.add(back, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+    // ---------------- 关于页 ----------------
+    func build_about() {
+        aboutPage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 10})
+        aboutPage.add(SDL3.createLabel({text: "关于青檬", font_size: fs(22), text_color: cText}),
+                      {grow: 0, shrink: 0, basis: 32})
+        // 顶部横幅：about.png（透明背景，原始 1130x524 横图）
+        //   ⚠ 必须用 PNG：APK 里 libimage_native.so 没静态链 libwebp（桌面/linux 有），
+        //     真机解码 webp 会失败 ⇒ 关于页顶部整块空白，所以这里只放 png。
+        //   只占页宽的 72%，两侧留白；高度反推自原图宽高比 ⇒ 任何屏宽下都不变形；
+        //   绘制时再按纹理真实尺寸做 contain 居中缩放，左右自动对称。
+        float bannerH = _float(pageW) * 0.72 * 524.0 / 1130.0
+        var banner = SDL3.createCanvas({w: pageW, h: _int(bannerH + 0.5), pad: 0, border: false, border_w: 0})
+        banner.set_bg_color(#00000000)
+        banner.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            if aboutTex == null and aboutPath != "" and files.exists(aboutPath) {
+                aboutTex = SDL3.loadImageTexture(r.handle, aboutPath)
+            }
+            if aboutTex != null {
+                var[float, float](iw, ih) = r.getTextureSize(aboutTex)
+                if iw > 0.0 and ih > 0.0 {
+                    float sc = cw / iw
+                    float sc2 = ch / ih
+                    if sc2 < sc { sc = sc2 }
+                    float dw = iw * sc
+                    float dh = ih * sc
+                    r.drawTextureFromTo(aboutTex, 0.0, 0.0, iw, ih,
+                                        ox + (cw - dw) * 0.5, oy + (ch - dh) * 0.5, dw, dh)
+                }
+            }
+        })
+        aboutPage.add(banner, {grow: 0, shrink: 0, basis: bannerH, align: 3})
+        aboutPage.add(SDL3.createLabel({text: "青檬 v0.1.0", font_size: fs(20), align: 1,
+            align_box: true, text_color: cText}), {grow: 0, shrink: 0, basis: 30, align: 3})
+        aboutPage.add(SDL3.createLabel({text: "极简本地播放器", font_size: fs(14), align: 1,
+            align_box: true, text_color: cSub}), {grow: 0, shrink: 0, basis: 24, align: 3})
+        aboutPage.add(SDL3.createLabel({text: "本地曲库 · 逐行歌词 · 找歌下载", font_size: fs(13),
+            align: 1, align_box: true, text_color: cSub}), {grow: 0, shrink: 0, basis: 22, align: 3})
+        aboutPage.add(SDL3.createLabel({text: "播放逻辑派生自 LenoMusic（Apache-2.0）", font_size: fs(12),
+            align: 1, align_box: true, truncate: 1, max_w: _float(pageW), text_color: cSub}),
+            {grow: 0, shrink: 0, basis: 20, align: 3})
+        var pad = SDL3.createCanvas({w: 10, h: 10, pad: 0, border: false, border_w: 0})
+        pad.set_bg_color(#00000000)
+        aboutPage.add(pad, {grow: 1, shrink: 1})
+        var back = SDL3.createButton({text: "返回设置", h: 44, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { show_page("settings") })
+        aboutPage.add(back, {grow: 0, shrink: 0, basis: 44, align: 3})
+    }
+
+    // ---------------- 播放列表面板（底部弹出样式，整页实现；含删除与整理歌词）----------------
+    func build_queue() {
+        queuePage = SDL3.createVBox({pad_x: 0, pad_y: 0, spacing: 8})
+        var handle = SDL3.createCanvas({w: 60, h: 14, pad: 0, border: false, border_w: 0})
+        handle.set_bg_color(#00000000)
+        handle.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            r.setColor(cDim)
+            r.fillRoundedRect(ox + 6.0, oy + 5.0, cw - 12.0, 4.0, 2.0)
+        })
+        queuePage.add(handle, {grow: 0, shrink: 0, basis: 14, align: 3})
+        queuePage.add(SDL3.createLabel({text: "播放列表 · " + _str(names.len()) + " 首",
+            font_size: fs(20), text_color: cText}), {grow: 0, shrink: 0, basis: 30})
+
+        var ops = SDL3.createHBox({h: 42, pad_x: 0, pad_y: 0, spacing: 8})
+        var bSleep = SDL3.createButton({text: "定时关闭", h: 40, font_size: fs(13),
+            bg_color: cBtn, text_color: cText})
+        bSleep.on_click(func() { build_sleep(); show_page("sleep") })
+        var bLyr = SDL3.createButton({text: "整理歌词", h: 40, font_size: fs(13),
+            bg_color: cBtn, text_color: cText})
+        bLyr.on_click(func() { start_lyrics_tidy() })
+        var bScan = SDL3.createButton({text: "重扫目录", h: 40, font_size: fs(13),
+            bg_color: cBtn, text_color: cText})
+        bScan.on_click(func() { scan_music(); build_queue(); show_page("queue") })
+        var bLib = SDL3.createButton({text: "曲库视图", h: 40, font_size: fs(13),
+            bg_color: cBtn, text_color: cText})
+        bLib.on_click(func() { show_page("lib") })
+        ops.add(bSleep, {grow: 1, shrink: 1})
+        ops.add(bLyr, {grow: 1, shrink: 1})
+        ops.add(bScan, {grow: 1, shrink: 1})
+        ops.add(bLib, {grow: 1, shrink: 1})
+        queuePage.add(ops, {grow: 0, shrink: 0, basis: 42, align: 3})
+
+        queuePage.add(SDL3.createLabel({text: "点一行播放 · 点右侧 × 移出曲库", font_size: fs(12),
+            truncate: 1, max_w: _float(pageW), text_color: cSub}), {grow: 0, shrink: 0, basis: 20})
+
+        queueCanvas = SDL3.createCanvas({w: pageW, h: 440, pad: 0, border: false, border_w: 0})
+        queueCanvas.set_bg_color(#00000000)
+        queueCanvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            int rowH = 50
+            int first = queueScroll
+            int n = names.len()
+            int k = 0
+            while k < 8 {
+                int idx = first + k
+                if idx >= n { break }
+                float y = oy + _float(k) * _float(rowH)
+                bool cur = q.current_name() == names[idx]
+                int rowBg = cBtn
+                int rowFg = cText
+                if cur { rowBg = cCard; rowFg = cAccent }
+                r.setColor(rowBg)
+                r.fillRoundedRect(ox, y + 2.0, cw, _float(rowH) - 4.0, 10.0)
+                string txt = names[idx]
+                if cur {
+                    r.setColor(cAccent)
+                    r.fillRoundedRect(ox + 8.0, y + 18.0, 4.0, 14.0, 2.0)
+                }
+                if lrcFontMid.ok {
+                    float maxTw = cw - 52.0
+                    var[float, float](tw0, th0) = lrcFontMid.measureString(txt)
+                    if tw0 > maxTw {
+                        if strings.len(txt) > 36 { txt = strings.slice(txt, 0, 35) }
+                        while strings.len(txt) > 1 {
+                            var[float, float](tw, th) = lrcFontMid.measureString(txt + "…")
+                            if tw <= maxTw { break }
+                            txt = strings.slice(txt, 0, strings.len(txt) - 2)
+                        }
+                        txt = txt + "…"
+                    }
+                    r.drawText(lrcFontMid, txt, ox + 20.0, y + 13.0, rowFg)
+                }
+                // 右侧挖一块底色再画删除叉（两条斜杠），防止长歌名压到叉上
+                float dx = ox + cw - 26.0
+                float dy = y + _float(rowH) * 0.5
+                r.setColor(rowBg)
+                r.fillRoundedRect(ox + cw - 46.0, y + 4.0, 42.0, _float(rowH) - 8.0, 8.0)
+                ic_bar(r, dx - 5.0, dy - 5.0, dx + 5.0, dy + 5.0, 2.2, cSub)
+                ic_bar(r, dx - 5.0, dy + 5.0, dx + 5.0, dy - 5.0, 2.2, cSub)
+                k = k + 1
+            }
+            if queueScroll > 0 or first + 8 < n {
+                r.setColor(cSub)
+                float sy = oy + ch - 18.0
+                string pageTxt = "↑↓ " + _str(queueScroll / 8 + 1) + "/" + _str((n + 7) / 8)
+                if lrcFontSmall.ok { r.drawTextCentered(lrcFontSmall, pageTxt, ox, cw, sy, cSub) }
+            }
+        })
+        queueCanvas.on_click(func(float cx, float cy, int btn) {
+            int row = _int(cy / 50.0)
+            int idx = queueScroll + row
+            if idx < 0 or idx >= names.len() { return }
+            if cx > queueCanvas.get_w() - 48.0 {
+                remove_track_at(idx)
+                build_queue()
+                show_page("queue")
+            } else {
+                if q.play_index(idx) { show_page("play") }
+                else { queueHint.set_text(q.err) }
+            }
+        })
+        queuePage.add(queueCanvas, {grow: 1, shrink: 1, basis: 440})
+
+        queueHint = SDL3.createLabel({text: "", font_size: fs(12), truncate: 1,
+            max_w: _float(pageW), text_color: cSub})
+        queuePage.add(queueHint, {grow: 0, shrink: 0, basis: 20})
+
+        var nav = SDL3.createHBox({h: 42, pad_x: 0, pad_y: 0, spacing: 8})
+        var bUp = SDL3.createButton({text: "上一页", h: 40, font_size: fs(12),
+            bg_color: cBtn, text_color: cText})
+        bUp.on_click(func() {
+            if queueScroll >= 8 { queueScroll = queueScroll - 8 }
+            SDL3.markFrameRedraw()
+        })
+        var bDown = SDL3.createButton({text: "下一页", h: 40, font_size: fs(12),
+            bg_color: cBtn, text_color: cText})
+        bDown.on_click(func() {
+            if queueScroll + 8 < names.len() { queueScroll = queueScroll + 8 }
+            SDL3.markFrameRedraw()
+        })
+        var bUndo = SDL3.createButton({text: "撤销删除", h: 40, font_size: fs(12),
+            bg_color: cBtn, text_color: cText})
+        bUndo.on_click(func() { undo_remove() })
+        queueWipeBtn = SDL3.createButton({text: "全部删除", h: 40, font_size: fs(12),
+            bg_color: cBtn, text_color: cText})
+        queueWipeBtn.on_click(func() { wipe_all_tracks() })
+        nav.add(bUp, {grow: 1, shrink: 1})
+        nav.add(bDown, {grow: 1, shrink: 1})
+        nav.add(bUndo, {grow: 1, shrink: 1})
+        nav.add(queueWipeBtn, {grow: 1, shrink: 1})
+        queuePage.add(nav, {grow: 0, shrink: 0, basis: 42, align: 3})
+
+        var back = SDL3.createButton({text: "返回播放", h: 44, font_size: fs(14), bg_color: cBtn, text_color: cText})
+        back.on_click(func() { show_page("play") })
+        queuePage.add(back, {grow: 0, shrink: 0, basis: 44, align: 3})
+        if undoPath != "" { queueHint.set_text("已移出「" + undoName + "」，可点撤销删除") }
+    }
+
+    // ---------------- 曲库管理：移出 / 撤销 / 批量补歌词 ----------------
+    func remove_track_at(int idx) {
+        if idx < 0 or idx >= names.len() { return }
+        string p = q.local_file_at(idx)
+        string base = pl.strip_ext(p)
+        string trash = dirs.join(musicDir, ".qm_trash")
+        dirs.mkdir_p(trash)
+        undoName = names[idx]
+        undoExtras = []
+        Array[string] exts = [".lrc", ".lrcx", ".jpg", ".png"]
+        int i = 0
+        while i < exts.len() {
+            string e = base + exts[i]
+            if files.exists(e) {
+                string dst = dirs.join(trash, dirs.basename(e))
+                if dirs.rename(e, dst) { undoExtras.add(dst) }
+            }
+            i = i + 1
+        }
+        string dstAudio = dirs.join(trash, dirs.basename(p))
+        if not dirs.rename(p, dstAudio) {
+            queueHint.set_text("移出失败：" + undoName)
+            return
+        }
+        undoPath = dstAudio
+        scan_music(false)
+        queueHint.set_text("已移出「" + undoName + "」，可点撤销删除")
+    }
+
+    func undo_remove() {
+        if undoPath == "" { queueHint.set_text("没有可撤销的删除"); return }
+        // 自动清理可能已经把这条从回收站里删掉了 ⇒ 先说清楚，别再报"目标已存在"
+        if not files.exists(undoPath) {
+            queueHint.set_text("「" + undoName + "」已不在回收站（可能被自动清理了）")
+            undoPath = ""
+            undoName = ""
+            undoExtras = []
+            return
+        }
+        string back = dirs.join(musicDir, dirs.basename(undoPath))
+        if dirs.rename(undoPath, back) {
+            int i = 0
+            while i < undoExtras.len() {
+                string e = undoExtras[i]
+                dirs.rename(e, dirs.join(musicDir, dirs.basename(e)))
+                i = i + 1
+            }
+            queueHint.set_text("已恢复「" + undoName + "」")
+            undoPath = ""
+            undoName = ""
+            undoExtras = []
+            scan_music(false)
+            build_queue()
+            show_page("queue")
+        } else {
+            queueHint.set_text("撤销失败：目标已存在")
+        }
+    }
+
+    // ---------------- 播放列表：全部删除（彻底删除音频 + 歌词 + 封面）----------------
+    //   两步确认：第一次点进入确认态（按钮变「再点确认」、5 秒不点自动取消），第二次才真删
+    func wipe_all_tracks() {
+        if not wipeArmed {
+            if names.len() == 0 {
+                queueHint.set_text("播放列表已经是空的")
+                return
+            }
+            wipeArmed = true
+            wipeTicks = 50
+            if queueWipeBtn != null { queueWipeBtn.set_text("再点确认") }
+            queueHint.set_text("不可恢复！再点一次确认删除全部 " + _str(names.len()) + " 首")
+            SDL3.markFrameRedraw()
+            return
+        }
+        wipeArmed = false
+        wipeTicks = 0
+        if queueWipeBtn != null { queueWipeBtn.set_text("全部删除") }
+        int n = names.len()
+        q.stop()
+        Array[string] exts = [".lrc", ".lrcx", ".jpg", ".png"]
+        int i = 0
+        while i < n {
+            string p = q.local_file_at(i)
+            if p != "" {
+                string base = pl.strip_ext(p)
+                int k = 0
+                while k < exts.len() {
+                    string e = base + exts[k]
+                    if files.exists(e) {
+                        try { files.delete(e) } catch err { print("[qm] wipe: del extra fail " + _str(err)) }
+                    }
+                    k = k + 1
+                }
+                try { files.delete(p) } catch err { print("[qm] wipe: del audio fail " + _str(err)) }
+            }
+            i = i + 1
+        }
+        // 回收站也清空（之前「× 移出曲库」留下的副本同样占空间）
+        string trash = dirs.join(musicDir, ".qm_trash")
+        if dirs.exists(trash) {
+            try { dirs.delete(trash) } catch err { print("[qm] wipe: del trash fail " + _str(err)) }
+        }
+        string op = order_file_path()
+        if files.exists(op) { try { files.delete(op) } catch err { print("[qm] wipe: del order fail " + _str(err)) } }
+        undoPath = ""
+        undoName = ""
+        undoExtras = []
+        scan_music(false)
+        build_queue()
+        show_page("queue")
+        queueHint.set_text("已彻底删除 " + _str(n) + " 首，播放列表已清空")
+        hintLbl.set_text("播放列表已清空")
+        SDL3.markFrameRedraw()
+    }
+
+    func start_lyrics_tidy() {
+        Array[string] jobs = []
+        int i = 0
+        while i < names.len() {
+            string p = q.local_file_at(i)
+            if not files.exists(pl.strip_ext(p) + ".lrc") {
+                jobs.add(p + "\t" + pl.split_title(names[i]) + " " + pl.split_artist(names[i]))
+            }
+            i = i + 1
+        }
+        if jobs.len() == 0 {
+            queueHint.set_text("曲库歌词已齐全")
+            return
+        }
+        string jobText = ""
+        i = 0
+        while i < jobs.len() {
+            jobText = jobText + jobs[i] + "\n"
+            i = i + 1
+        }
+        queueHint.set_text("正在为 " + _str(jobs.len()) + " 首补歌词…")
+        SDL3.markFrameRedraw()
+        threads.start(qm_lyrics_worker, lyricsRx, jobText)
+    }
+
+    // ---------------- 找歌：发起搜索（网络在后台线程）----------------
+    // 正在搜时同一个按钮变「停止」：递增 req 丢弃在途结果，不等网络返回
+    func start_search() {
+        if findBusy {
+            findReq = findReq + 1
+            if findMoreMode { findPageNo = findPageNo - 1 }
+            findMoreMode = false
+            findBusy = false
+            findGo.set_text("搜索")
+            findHint.set_text("已停止搜索")
+            SDL3.markFrameRedraw()
+            return
+        }
+        string key = strings.trim(findEdit.get_text())
+        if key == "" { findHint.set_text("先输入歌名或歌手"); return }
+        findKey = key
+        findPageNo = 0
+        findMoreMode = false
+        found = []
+        findSel = []
+        findScroll = 0
+        findHasMore = false
+        findReq = findReq + 1
+        findBusy = true
+        findGo.set_text("停止")
+        findHint.set_text("正在搜索「" + key + "」…")
+        update_find_buttons()
+        SDL3.markFrameRedraw()
+        threads.start(qm_find_worker, findRx, key, "0", _str(findReq))
+    }
+
+    // ---------------- 找歌：加载下一页（每页 50 条，实测零重叠）----------------
+    func start_more() {
+        if findBusy { findHint.set_text("正在等上一批结果…"); return }
+        if findKey == "" or found.len() == 0 { findHint.set_text("先搜一首歌"); return }
+        if not findHasMore { findHint.set_text("已经到底了，没有更多结果"); return }
+        findPageNo = findPageNo + 1
+        findMoreMode = true
+        findReq = findReq + 1
+        findBusy = true
+        findGo.set_text("停止")
+        findHint.set_text("正在加载更多…（已有 " + _str(found.len()) + " 首）")
+        SDL3.markFrameRedraw()
+        threads.start(qm_find_worker, findRx, findKey, _str(findPageNo), _str(findReq))
+    }
+
+    // ---------------- 找歌：多选状态 → 按钮文案同步 ----------------
+    func update_find_buttons() {
+        if findAdd == null { return }
+        if dlBatch {
+            int cur = dlBatchDone + dlBatchFail + 1
+            if cur > dlBatchTotal { cur = dlBatchTotal }
+            findAdd.set_text("正在加入 " + _str(cur) + "/" + _str(dlBatchTotal) + "…")
+        } else {
+            findAdd.set_text("加入播放列表（" + _str(findSel.len()) + "）")
+        }
+        if findSelAll != null {
+            if found.len() > 0 and findSel.len() >= found.len() { findSelAll.set_text("取消全选") }
+            else { findSelAll.set_text("全选") }
+        }
+    }
+
+    // 全选 / 取消全选（只针对当前已加载的结果；加载更多后新行默认不选）
+    func toggle_find_all() {
+        if dlBatch { findHint.set_text("正在加入播放列表，稍等…"); return }
+        if found.len() == 0 { return }
+        bool allSel = findSel.len() >= found.len()
+        findSel = []
+        if not allSel {
+            int i = 0
+            while i < found.len() {
+                findSel.add(i)
+                i = i + 1
+            }
+        }
+        update_find_buttons()
+        SDL3.markFrameRedraw()
+    }
+
+    // ---------------- 播放列表排序：新加入的歌追加在末尾（顺序存 music/.qm_order.txt）----------------
+    func order_file_path(): string {
+        return dirs.join(musicDir, ".qm_order.txt")
+    }
+
+    func load_tail_order(): Array[string] {
+        Array[string] tails = []
+        string op = order_file_path()
+        if not files.exists(op) { return tails }
+        string raw = ""
+        try { raw = files.read(op) } catch err { raw = "" }
+        Array[string] lines = strings.split(raw, "\n")
+        int i = 0
+        while i < lines.len() {
+            string ln = strings.trim(lines[i])
+            if ln != "" { tails.add(dirs.join(musicDir, ln)) }
+            i = i + 1
+        }
+        return tails
+    }
+
+    func append_tail_order(Array[string] added) {
+        if added.len() == 0 { return }
+        string op = order_file_path()
+        Array[string] existing = []
+        if files.exists(op) {
+            string raw = ""
+            try { raw = files.read(op) } catch err { raw = "" }
+            Array[string] lines = strings.split(raw, "\n")
+            int i = 0
+            while i < lines.len() {
+                string ln = strings.trim(lines[i])
+                if ln != "" { existing.add(ln) }
+                i = i + 1
+            }
+        }
+        int i = 0
+        while i < added.len() {
+            string nm = added[i]
+            bool dup = false
+            int k = 0
+            while k < existing.len() {
+                if existing[k] == nm { dup = true }
+                k = k + 1
+            }
+            if not dup { existing.add(nm) }
+            i = i + 1
+        }
+        string out = ""
+        i = 0
+        while i < existing.len() {
+            out = out + existing[i] + "\n"
+            i = i + 1
+        }
+        try { files.write(op, out) } catch err { print("[qm] order write fail " + _str(err)) }
+    }
+
+    // ---------------- 找歌：把勾选的歌批量加入播放列表（后台逐个下载）----------------
+    //   加入播放列表 = 下载进曲库（青檬的播放列表就是扫描 musicDir 得到的曲库表 ✓）
+    //   已在库里的跳过；同一批里重名的也只下一个；下完统一 scan_music 刷新列表
+    func add_selected_to_playlist() {
+        if dlBatch { findHint.set_text("正在加入播放列表，稍等…"); return }
+        if findSel.len() == 0 { findHint.set_text("先点歌曲行勾选，可多选"); return }
+        Array[string] jobs = []
+        Array[string] planned = []
+        int skipped = 0
+        int i = 0
+        while i < found.len() {
+            bool sel = false
+            int k = 0
+            while k < findSel.len() {
+                if findSel[k] == i { sel = true }
+                k = k + 1
+            }
+            if sel {
+                kw.Song s = found[i] as kw.Song
+                string p = dirs.join(musicDir, kw.file_name_of(s))
+                string base = pl.strip_ext(dirs.basename(p))
+                bool dup = files.exists(p)
+                int d = 0
+                while d < planned.len() {
+                    if planned[d] == base { dup = true }
+                    d = d + 1
+                }
+                if dup {
+                    skipped = skipped + 1
+                } else {
+                    planned.add(base)
+                    jobs.add(s.rid + "\t" + p + "\t" + s.name + " " + s.artist + "\t" + s.name + " · " + s.artist)
+                }
+            }
+            i = i + 1
+        }
+        findSel = []
+        if jobs.len() == 0 {
+            update_find_buttons()
+            findHint.set_text("选中的歌已在播放列表里（" + _str(skipped) + " 首）")
+            SDL3.markFrameRedraw()
+            return
+        }
+        dlJobs = jobs
+        dlBatch = true
+        dlBatchTotal = jobs.len()
+        dlBatchDone = 0
+        dlBatchFail = 0
+        dlBatchSkip = skipped
+        dlBatchAdded = []
+        update_find_buttons()
+        SDL3.markFrameRedraw()
+        start_next_dl()
+        // 立刻回到播放页，下载在后台继续，完成后在提示行报结果
+        show_page("play")
+    }
+
+    // 批量下载调度：取队首开工；队列空了收尾（统一扫库 + 报结果）
+    func start_next_dl() {
+        if dlJobs.len() == 0 {
+            dlBusy = false
+            dlBatch = false
+            append_tail_order(dlBatchAdded)
+            scan_music(false)
+            string msg = "新加入播放列表 " + _str(dlBatchDone) + " 首，共计 " + _str(names.len()) + " 首"
+            if dlBatchFail > 0 { msg = msg + "，失败 " + _str(dlBatchFail) + " 首" }
+            if dlBatchSkip > 0 { msg = msg + "，已在列表 " + _str(dlBatchSkip) + " 首" }
+            findHint.set_text(msg)
+            show_toast(msg)
+            update_find_buttons()
+            SDL3.markFrameRedraw()
+            return
+        }
+        string job = dlJobs[0] as string
+        dlJobs.remove(0)
+        Array[string] parts = strings.split(job, "\t")
+        if parts.len() < 4 { dlBatchFail = dlBatchFail + 1; start_next_dl(); return }
+        dlTitle = parts[3]
+        dlPath = parts[1]
+        dlBusy = true
+        int cur = dlBatchDone + dlBatchFail + 1
+        if cur > dlBatchTotal { cur = dlBatchTotal }
+        findHint.set_text("正在加入 " + _str(cur) + "/" + _str(dlBatchTotal) + "：「" + dlTitle + "」…")
+        hintLbl.set_text("正在加入播放列表 " + _str(cur) + "/" + _str(dlBatchTotal) + "：「" + dlTitle + "」")
+        update_find_buttons()
+        SDL3.markFrameRedraw()
+        threads.start(qm_dl_worker, findDl, parts[0], parts[1], parts[2])
+    }
+
+    // ---------------- 主线程轮询后台通道（onTick 每 100ms 调一次）----------------
+    func poll_workers() {
+        while true {
+            var m = findRx.try_receive()
+            if m is null { break }
+            string msg = m as string
+            int bar = strings.byte_find(msg, "|", 0)
+            if bar <= 0 { continue }
+            // 过期结果（点过停止 / 已被新搜索顶掉）直接丢弃
+            if _int(strings.byte_slice(msg, 0, bar - 1)) != findReq { continue }
+            string body = strings.byte_slice(msg, bar + 1, strings.byte_len(msg) - 1)
+            bool more = findMoreMode
+            findMoreMode = false
+            findBusy = false
+            findGo.set_text("搜索")
+            if body == "" {
+                if more { findPageNo = findPageNo - 1 }
+                findHint.set_text("搜索失败，检查网络后再试")
+            } else if body.starts_with("!ERR|") {
+                if more { findPageNo = findPageNo - 1 }
+                findHint.set_text(strings.slice(body, 5, body.len() - 1))
+            } else {
+                Array[kw.Song] got = kw.parse_search(body)
+                if not more { found = [] }
+                int i = 0
+                while i < got.len() {
+                    found.add(got[i])
+                    i = i + 1
+                }
+                while findScroll >= 8 and findScroll >= found.len() { findScroll = findScroll - 8 }
+                findHasMore = got.len() >= 50
+                int total = kw.parse_total(body)
+                if more and got.len() == 0 { findHasMore = false }
+                if found.len() == 0 {
+                    findHint.set_text("没搜到相关歌曲，换个关键词试试")
+                } else if findHasMore {
+                    string h = _str(found.len()) + " 首"
+                    if total > found.len() { h = h + " / 共约 " + _str(total) + " 首" }
+                    findHint.set_text(h)
+                } else {
+                    findHint.set_text("共 " + _str(found.len()) + " 首，已全部显示")
+                }
+                update_find_buttons()
+            }
+            SDL3.markFrameRedraw()
+        }
+        while true {
+            var d = findDl.try_receive()
+            if d is null { break }
+            string msg = d as string
+            dlBusy = false
+            if msg.starts_with("OK|") {
+                dlBatchDone = dlBatchDone + 1
+                if dlPath != "" { dlBatchAdded.add(dirs.basename(dlPath)) }
+            } else {
+                dlBatchFail = dlBatchFail + 1
+            }
+            // 接着下队里下一首；队列空了 start_next_dl 内部会收尾扫库、改提示
+            start_next_dl()
+            SDL3.markFrameRedraw()
+        }
+        while true {
+            var y = lyricsRx.try_receive()
+            if y is null { break }
+            string msg = y as string
+            queueHint.set_text("已补歌词 " + strings.slice(msg, 3, msg.len()) + " 首")
+            SDL3.markFrameRedraw()
+        }
+    }
+
+    // ---------------- 首次启动自动播种 ----------------
+    //   只在"自己的曲库目录里一首音频都没有"时才补（有歌就完全不碰，不打扰已有用户）；
+    //   成功播过种写标记 qm_seed_done.txt，之后即使用户把歌删空也不再往里塞。
+    func seed_flag_path(): string {
+        return dirs.join(dirs.script_dir(), "qm_seed_done.txt")
+    }
+
+    func music_dir_audio_count(): int {
+        int n = 0
+        if musicDir == "" or not dirs.exists(musicDir) { return 0 }
+        var all = dirs.listdir(musicDir)
+        for all to nm {
+            string s = _str(nm)
+            if s.starts_with("@") { continue }
+            string e = strings.to_lower(dirs.extname(s))
+            if e == ".mp3" or e == ".flac" or e == ".wav" or e == ".ogg" or e == ".m4a" { n = n + 1 }
+        }
+        return n
+    }
+
+    func maybe_start_seed() {
+        if seedBusy { return }
+        if files.exists(seed_flag_path()) { return }
+        if music_dir_audio_count() > 0 { return }
+        seedBusy = true
+        seedOk = 0
+        seedAdded = []
+        hintLbl.set_text("首次启动：正在准备 " + _str(SEED_TARGET) + " 首试听曲…")
+        print("[seed] start (music dir empty)")
+        threads.start(qm_seed_worker, seedRx, musicDir)
+    }
+
+    func finish_seed(int searched) {
+        seedBusy = false
+        int ok = seedOk
+        if ok > 0 {
+            try { files.write(seed_flag_path(), "ok=" + _str(ok) + "\n") } catch e {
+                print("[seed] flag write fail")
+            }
+            append_tail_order(seedAdded)
+            scan_music(false)
+            show_toast("首次启动已备好 " + _str(ok) + " 首试听曲，点播放就能听")
+        } else if searched > 0 {
+            show_toast("试听曲这次没准备好，可以到「找歌」自己搜一首")
+        } else {
+            hintLbl.set_text("网络不通，试听曲下次启动再试")
+        }
+        print("[seed] end ok=" + _str(ok) + " searched=" + _str(searched))
+        SDL3.markFrameRedraw()
+    }
+
+    func poll_seed() {
+        while true {
+            var m = seedRx.try_receive()
+            if m is null { break }
+            string msg = m as string
+            Array[string] parts = strings.split(msg, "\t")
+            if msg.starts_with("P\t") {
+                if parts.len() >= 4 and curPage == "play" {
+                    hintLbl.set_text("首次启动：正在准备试听曲 " + parts[1] + "/"
+                                     + _str(SEED_TARGET) + "：「" + parts[2] + "」…")
+                }
+            } else if msg.starts_with("OK\t") {
+                if parts.len() >= 4 {
+                    seedOk = seedOk + 1
+                    seedAdded.add(parts[1])
+                }
+            } else if msg.starts_with("END\t") {
+                int searched = 0
+                if parts.len() >= 3 { searched = _int_or(parts[2], 0) }
+                finish_seed(searched)
+            }
+            SDL3.markFrameRedraw()
+        }
+    }
+
+    // ---------------- 扫描本地曲库 ----------------
+    // ★ 第 3 批：收封面线程的结果（只认当前这首，过期结果直接丢 ✓）
+    func poll_cover() {
+        while true {
+            var y = coverRx.try_receive()
+            if y is null { break }
+            string msg = y as string
+            Array[string] parts = strings.split(msg, "\n")
+            if parts.len() >= 2 {
+                string path = parts[0]
+                string img = parts[1]
+                if path == coverWanted and path == q.current() {
+                    coverImgPath = img
+                    SDL3.markFrameRedraw()
+                }
+            }
+        }
+    }
+
+    // ★ 第 2 批：读 Java 侧写的「公共曲库路径表」，并入播放器列表（去重由 player 负责）
+    //   返回新增条数（0 = 没有新东西）
+    func load_media_paths(): int {
+        if mediaPathsFile == "" { return 0 }
+        if not files.exists(mediaPathsFile) { return 0 }
+        string raw = ""
+        try { raw = files.read(mediaPathsFile) } catch e { return 0 }
+        if raw == "" { return 0 }
+        Array[string] lines = strings.split(raw, "\n")
+        Array[string] ps = []
+        int i = 0
+        while i < lines.len() {
+            string ln = strings.trim(lines[i])
+            if ln != "" { ps.add(ln) }
+            i = i + 1
+        }
+        return q.add_local_paths(ps)
+    }
+
+    // 按播放器当前列表重建曲库页数据（新增/合并后用 ✓）
+    func refresh_lib_names() {
+        names = []
+        int n = q.count()
+        int i = 0
+        while i < n {
+            names.add(pl.strip_ext(dirs.basename(q.local_file_at(i))))
+            i = i + 1
+        }
+        apply_lib_filter()
+    }
+    //   autoplay 默认 false：启动/重扫只载入并显示第一首，停在 0:00，点「播放」才出声
+    func scan_music(bool autoplay = false) {
+        // 记下扫描前正在播/暂停的曲目与位置：q.scan 会停掉音频，扫完要原样接回去
+        //（否则后台加新歌完成时会把正在听的歌掐断）
+        string prevPath = q.current()
+        bool wasPlaying = q.playing
+        float prevPos = q.position()
+        int n = q.scan(musicDir)
+        // 新加入的歌按加入顺序追加在末尾（其余仍按文件名升序）
+        if n > 0 {
+            Array[string] tails = load_tail_order()
+            if tails.len() > 0 { q.apply_tail_order(tails) }
+        }
+        // ★ 第 2 批：把系统媒体库（公共目录）里的音频并进来；合并后重新统计
+        load_media_paths()
+        n = q.count()
+        names = []
+        libAllNames = []
+        libAllPaths = []
+        int i = 0
+        while i < n {
+            string p = q.local_file_at(i)   // 扫目录口径（local_at 只给队列模式用 ✓）
+            names.add(pl.strip_ext(dirs.basename(p)))
+            libAllNames.add(names[i])
+            libAllPaths.add(p)
+            i = i + 1
+        }
+        apply_lib_filter()
+        bool restored = false
+        int prevIdx = -1
+        if n > 0 and prevPath != "" {
+            int k = 0
+            while k < n {
+                if q.local_file_at(k) == prevPath { prevIdx = k }
+                k = k + 1
+            }
+            if prevIdx >= 0 {
+                if q.play_index(prevIdx) {
+                    if prevPos > 0.3 { q.seek_seconds(prevPos) }
+                    if not wasPlaying { q.toggle() }
+                    restored = true
+                }
+            }
+        }
+        // 原来那首已被删掉（比如清空播放列表）：把缓存的音频对象也销毁，
+        // 否则 q.toggle() 还会把已删除的旧歌 resume 出来
+        if prevPath != "" and prevIdx < 0 and not restored {
+            q.close()
+            lastTrackPath = ""
+            lastPlayingShown = false
+            lastLyricIdx = -2
+            coverImgPath = ""
+            SDL3.markFrameRedraw()
+        }
+        // ★ 2026-12-30（第 1 批）：冷启动按上次听的歌 + 位置定位
+        //   · 只做一次（prevPath == "" ⇒ 启动/首次扫描，不是中途重扫）
+        //   · 按 basename 匹配：文件被挪了位置但只要还在曲库目录里就能找到 ✓
+        //   · 找到 ⇒ 载入并 seek 到上次位置；**不自动起播**（除非用户开了 autoplay）
+        //   · 找不到 ⇒ 清掉 last、退回第一首（同样按 autoplay 决定放不放）
+        if n > 0 and prevPath == "" and not restored and lastTrack != "" {
+            int k = 0
+            int hitIdx = -1
+            while k < n {
+                if dirs.basename(q.local_file_at(k)) == lastTrack { hitIdx = k }
+                k = k + 1
+            }
+            if hitIdx >= 0 {
+                if q.play_index(hitIdx) {
+                    if lastPos > 0.3 { q.seek_seconds(lastPos) }
+                    if not autoplay { q.toggle() }        // 定位住但先不响 ✓
+                    restored = true
+                }
+            } else {
+                lastTrack = ""
+                lastPos = 0.0
+                save_settings()                        // 上次那首没了 ⇒ 清掉 last ✓
+                if q.play_index(0) {
+                    if not autoplay { q.toggle() }     // 退回第一首（起不起播仍看 autoplay）
+                    restored = true
+                }
+            }
+        }
+        if restored {
+            hintLbl.set_text("已载入 " + _str(n) + " 首")
+        } else if n > 0 {
+            if autoplay {
+                q.play_index(0)
+                hintLbl.set_text("已载入 " + _str(n) + " 首")
+            } else {
+                hintLbl.set_text("已载入 " + _str(n) + " 首，点播放开始")
+            }
+        } else {
+            hintLbl.set_text("目录里没有音频（" + musicDir + "）")
+        }
+        sync_ui()
+    }
+
+    // ---------------- 媒体状态上报给 Android 宿主（通知栏 / 锁屏 / 媒体中心）----------------
+    //   走 print() 的 stdout hook（见 leno_jni.c）：每行一条 [QMSTATE]|...，
+    //   Java 侧 onOutput(byte[]) 解析后更新 MediaSession 与 MediaStyle 通知。
+    //   正常每秒一次（进度条走），播放态切换或收到媒体键时立即补发一次。
+    func emit_media_state(bool force = false) {
+        stateTick = stateTick + 1
+        if not force and stateTick < 10 { return }
+        stateTick = 0
+        int playingFlag = 0
+        if q.playing { playingFlag = 1 }
+        // ★ 第 3 批：内嵌标签优先，缺失才退回文件名拆法（meta* 在 sync_ui 切歌时读好）
+        string title = metaTitle
+        if title == "" { title = pl.split_title(q.current_name()) }
+        if title == "" { title = "青檬" }
+        string artist = metaArtist
+        if artist == "" { artist = pl.split_artist(q.current_name()) }
+        if artist == "" { artist = "本地曲库" }
+        string coverPath = coverImgPath
+        if coverPath == "" { coverPath = iconPath }
+        print("[QMSTATE]|" + _str(playingFlag) + "|" + title + "|" + artist + "|"
+              + coverPath + "|" + _str(q.position()) + "|" + _str(q.duration()) + "|" + metaAlbum)
+    }
+
+    func sync_ui() {
+        bool playStateChanged = q.playing != lastPlayingShown
+        // 切歌了：刷新封面（后台线程去抠，先显示占位）+ 读内嵌标签
+        string cp = q.current()
+        bool trackChanged = cp != lastTrackPath
+        if trackChanged {
+            lastTrackPath = cp
+            lastLyricIdx = -2
+            coverImgPath = ""                  // 占位（青檬图标），线程回来再替换 ✓
+            coverWanted = cp
+            if cp != "" { threads.start(qm_cover_worker, coverRx, cp) }
+            metaFor = cp
+            metaTitle = ""
+            metaArtist = ""
+            metaAlbum = ""
+            if cp != "" {
+                var ti = tags.read_tags(cp)
+                metaTitle = ti.title
+                metaArtist = ti.artist
+                metaAlbum = ti.album
+                // 最近播放：换到一首新歌就记一笔（显示名口径，与曲库/收藏一致）
+                push_recent(pl.strip_ext(dirs.basename(cp)))
+            }
+            SDL3.markFrameRedraw()
+        }
+        // 定时关闭：听完整首歌后停止
+        if sleepAfterTrack and armedTrack != "" {
+            bool ended = false
+            if trackChanged and armedTrack != cp { ended = true }
+            if playStateChanged and not q.playing and q.position() >= q.duration() - 0.6 { ended = true }
+            if ended {
+                q.stop()
+                sleepAfterTrack = false
+                armedTrack = ""
+                sleepMinutes = 0
+                sleepUntilMs = 0.0
+                hintLbl.set_text("定时关闭：听完当前首，已停止")
+                if sleepHint != null { sleepHint.set_text("已按「听完当前首」停止播放") }
+                if sleepSettingLbl != null { sleepSettingLbl.set_text("定时关闭 · 关闭") }
+                emit_media_state(true)
+            } else if trackChanged {
+                armedTrack = cp
+            }
+        }
+        string curName = q.current_name()
+        string title = metaTitle
+        if title == "" { title = pl.split_title(curName) }
+        if title == "" { title = "青檬" }
+        titleLbl.set_text(title)
+        string artist = metaArtist
+        if artist == "" { artist = pl.split_artist(curName) }
+        if artist == "" {
+            if curName == "" { artist = "尚未播放" } else { artist = "本地曲库" }
+        }
+        artistLbl.set_text(artist)
+        // 正在播了就别再挂着「点播放开始」的初始提示（从上一首/列表切歌开播时也会遇到）
+        if q.playing and hintLbl.get_text() == "已载入 " + _str(names.len()) + " 首，点播放开始" {
+            hintLbl.set_text("已载入 " + _str(names.len()) + " 首")
+        }
+        timeLbl.set_text(fmt_time(q.position()) + " / " + fmt_time(q.duration()))
+        int li = q.lyric_index()
+        if li != lastLyricIdx {
+            lastLyricIdx = li
+            if li >= 0 { lyricLbl.set_text(q.lyric_text_at(li)) }
+            else { lyricLbl.set_text("") }
+        }
+        // 播放/暂停图标是矢量画在 Canvas 上的：状态变了补一拍重绘
+        if q.playing != lastPlayingShown {
+            lastPlayingShown = q.playing
+            SDL3.markFrameRedraw()
+        }
+        if q.err != "" { hintLbl.set_text(q.err) }
+        if q.playing or curPage == "lrc" { SDL3.markFrameRedraw() }
+        // ★ 第 1 批：记住"上次听到哪" —— 切歌立即落盘、暂停立即落盘、播放中每约 5 秒落一次
+        //   （只在真有曲目载入时写，避免空库启动反复覆盖 settings）
+        saveTicks = saveTicks + 1
+        bool duePeriodic = saveTicks >= 50 and q.playing   // 只在真的在播时才定时落盘（暂停后不反复写 flash）
+        if trackChanged or (playStateChanged and not q.playing) or duePeriodic {
+            saveTicks = 0
+            if q.current() != "" { save_settings() }
+        }
+        emit_media_state(playStateChanged)
+    }
+
+    // ---------------- 系统安全区（状态栏 / 底部手势条）----------------
+    //   主题不再全屏，内容按 edge-to-edge 铺满整屏；由 SDL_GetWindowSafeArea 读出
+    //   安全矩形，把顶部状态栏、底部手势条的高度转成 root 的上下内边距。
+    //   返回 true 表示已拿到有效值（不再重试）。
+    func probe_insets(): bool {
+        if _os() != "android" { return true }
+        if win.handle == null { return false }
+        if sdlLib == null {
+            try { sdlLib = ffi.load("libSDL3.so") } catch e { sdlLib = null }
+            if sdlLib == null { return false }
+        }
+        Ptr rect = ffi.malloc(16)
+        if rect == null { return false }
+        ffi.write_int(rect, 0, 0)
+        ffi.write_int(rect, 4, 0)
+        ffi.write_int(rect, 8, 0)
+        ffi.write_int(rect, 12, 0)
+        int ok = ffi.call_int(sdlLib, "SDL_GetWindowSafeArea", win.handle, rect)
+        int sx = ffi.read_int(rect, 0)
+        int sy = ffi.read_int(rect, 4)
+        int sw = ffi.read_int(rect, 8)
+        int sh = ffi.read_int(rect, 12)
+        ffi.free(rect)
+        if ok == 0 or sh <= 0 { return false }
+        int lh = win.getSize().h
+        int ph = win.getSizeInPixels().h
+        float scale = 1.0
+        // 安全矩形若比逻辑窗还高，说明给的是物理像素 → 折算回逻辑坐标
+        if sh > lh + 1 and ph > lh + 1 { scale = _float(lh) / _float(ph) }
+        float top = _float(sy) * scale
+        float bot = _float(ph) - _float(sy + sh)
+        if sh <= lh + 1 and ph > lh + 1 { bot = _float(lh) - _float(sy + sh) }
+        bot = bot * scale
+        if bot < 0.0 { bot = 0.0 }
+        if top < 0.0 { top = 0.0 }
+        print("[qm] safe rect " + _str(sx) + "," + _str(sy) + "," + _str(sw) + "," + _str(sh)
+              + " -> insetTop=" + _str(top) + " insetBottom=" + _str(bot) + " scale=" + _str(scale))
+        if top != insetTop or bot != insetBottom {
+            insetTop = top
+            insetBottom = bot
+            if root != null {
+                root.padTop = insetTop + 4.0
+                root.padBottom = insetBottom + 8.0
+                SDL3.markFrameRedraw()
+            }
+        }
+        return true
+    }
+
+    func onTick() {
+        if not splashDone {
+            splashTicks = splashTicks + 1
+            if splashTicks >= 8 {
+                splashDone = true
+                if splashTex != null { SDL3.destroyTexture(splashTex); splashTex = null }
+                win.setRootAt(root, 0, 0)
+                SDL3.markFrameRedraw()
+            }
+            return
+        }
+        if not insetsDone and insetTries < 30 {
+            insetTries = insetTries + 1
+            if probe_insets() { insetsDone = true }
+        }
+        q.tick()
+        sync_ui()
+        poll_cover()
+        poll_workers()
+        poll_seed()
+        // 一次性提示超时自动消失（约 8 秒）
+        if toastTicks > 0 {
+            toastTicks = toastTicks - 1
+            if toastTicks <= 0 {
+                if hintLbl.get_text() == toastMsg { hintLbl.set_text("") }
+                toastMsg = ""
+                SDL3.markFrameRedraw()
+            }
+        }
+        // 「全部删除」确认态超时自动取消（5 秒）
+        if wipeTicks > 0 {
+            wipeTicks = wipeTicks - 1
+            if wipeTicks <= 0 and wipeArmed {
+                wipeArmed = false
+                if queueWipeBtn != null { queueWipeBtn.set_text("全部删除") }
+                if curPage == "queue" { queueHint.set_text("已取消全部删除") }
+                SDL3.markFrameRedraw()
+            }
+        }
+        // 歌单删除确认态超时自动取消（4 秒）
+        if listDelTicks > 0 {
+            listDelTicks = listDelTicks - 1
+            if listDelTicks <= 0 and listDelArm >= 0 {
+                listDelArm = -1
+                if curPage == "lists" and listsHint != null { listsHint.set_text("已取消删除") }
+                SDL3.markFrameRedraw()
+            }
+        }
+        // 「清空回收站」确认态超时自动取消（4 秒）
+        if emptyTicks > 0 {
+            emptyTicks = emptyTicks - 1
+            if emptyTicks <= 0 and emptyArmed {
+                emptyArmed = false
+                if storeEmptyBtn != null { storeEmptyBtn.set_text("清空回收站") }
+                if curPage == "store" and storeHint != null { storeHint.set_text("已取消清空回收站") }
+                SDL3.markFrameRedraw()
+            }
+        }
+        // ★ 第 4 批：定时关闭改按**真实时间**到期（times.ms() 绝对时刻比较）
+        //   原来减 tick 计数：界面卡顿/后台省电时 tick 变慢 ⇒ 实际关得比设定晚（会漂）
+        if sleepUntilMs > 0.0 {
+            float leftMs = sleepUntilMs - times.ms()
+            if leftMs <= 0.0 {
+                sleepUntilMs = 0.0
+                sleepMinutes = 0
+                sleepShownMin = -1
+                q.stop()
+                hintLbl.set_text("定时关闭：已停止播放")
+                if sleepHint != null { sleepHint.set_text("定时结束，已停止播放") }
+                if sleepSettingLbl != null { sleepSettingLbl.set_text("定时关闭 · 关闭") }
+                emit_media_state(true)
+                SDL3.markFrameRedraw()
+            } else {
+                int rm = _int(leftMs / 60000.0 + 0.999)
+                if rm < 1 { rm = 1 }
+                if rm != sleepShownMin {                 // 剩余分钟变了才刷新文案（不用每拍重绘）
+                    sleepShownMin = rm
+                    if sleepHint != null { sleepHint.set_text("剩余约 " + _str(rm) + " 分钟") }
+                    SDL3.markFrameRedraw()
+                }
+            }
+        }
+    }
+
+    func handleEvent(Event ev): bool {
+        if ev.isQuit() or ev.isWindowClose() {
+            q.close()
+            return false
+        }
+        // 媒体键：Java 通知栏 / MediaSession / 蓝牙线控统一投 SDL 键事件进来
+        //   204=播放暂停 205=下一曲 206=上一曲 207=强制播放 208=强制暂停（F13..F17）
+        //   261/258/259 = SDL 标准 AUDIOPLAY/AUDIONEXT/AUDIOPREV（耳机线控）
+        if ev.isKeyDown() and not ev.keyRepeat() {
+            int sc = ev.scancode()
+            if sc == 204 or sc == 261 or sc == 207 or sc == 208 {
+                if sc == 207 {
+                    if not q.playing { q.toggle() }
+                } else if sc == 208 {
+                    if q.playing { q.toggle() }
+                } else {
+                    q.toggle()
+                }
+                SDL3.markFrameRedraw()
+                emit_media_state(true)
+                return true
+            }
+            if sc == 205 or sc == 258 {
+                q.next()
+                SDL3.markFrameRedraw()
+                emit_media_state(true)
+                return true
+            }
+            if sc == 206 or sc == 259 {
+                q.prev()
+                SDL3.markFrameRedraw()
+                emit_media_state(true)
+                return true
+            }
+            // 209 = 系统媒体卡片拖进度条：Java 把目标毫秒写进 SDL hint "QM_SEEK_MS"
+            if sc == 209 {
+                string sv = SDL3.getHint("QM_SEEK_MS", "")
+                if sv != "" {
+                    float sec = _float(_int(sv)) / 1000.0
+                    if sec < 0.0 { sec = 0.0 }
+                    float dur = q.duration()
+                    if dur > 0.0 and sec > dur { sec = dur }
+                    // 暂停时拖进度条不应该把歌放出来：seek_seconds 会 resume，记下原状态再还原
+                    bool wasPlaying = q.playing
+                    q.seek_seconds(sec)
+                    if not wasPlaying and q.playing { q.toggle() }
+                    SDL3.markFrameRedraw()
+                    emit_media_state(true)
+                }
+                return true
+            }
+            // 210 = Java 侧媒体库扫描完成（公共目录有增删）⇒ 把新路径并进曲库
+            if sc == 210 {
+                int added = load_media_paths()
+                refresh_lib_names()
+                if added > 0 { show_toast("曲库已更新：新增 " + _str(added) + " 首") }
+                SDL3.markFrameRedraw()
+                return true
+            }
+        }
+        if ev.isDismissKey() {
+            if curPage != "play" {
+                ev.consumeDismiss()      // 告诉框架：返回键已由页面消费，别再自动关窗口
+                show_page("play")
+                return true
+            }
+            q.close()
+            SDL3.requestExit()
+            return false
+        }
+        return true
+    }
+
+    func run() {
+        SDL3.ttfInit()
+        SDL3.setTheme(SDL3.lightTheme())
+        // 桌面保持 420x740 线框比例；Android 按物理像素铺满整屏（不再用 FULLSCREEN 标志 ——
+        // 那会让 SDL 进沉浸式、把系统状态栏藏掉），再按 setAndroidDensity 折算成逻辑坐标（约 354x792 dp）
+        int wflags = 0
+        win = SDL3.createWindow({title: "青檬", w: 420, h: 740, flags: wflags})
+        if not win.ok { SDL3.ttfQuit(); return }
+        int ww = win.getSize().w
+        int wh = win.getSize().h
+        pageW = ww - 32
+        if pageW < 240 { pageW = 240 }
+        print("[qm] window " + _str(ww) + "x" + _str(wh) + " logical, pageW=" + _str(pageW))
+        probe_insets()
+
+        findRx = threads.channel(8)
+        findDl = threads.channel(4)
+        lyricsRx = threads.channel(8)
+        seedRx = threads.channel(8)
+        coverRx = threads.channel(8)
+        load_settings()
+        load_likes()
+        load_recent()
+        load_lists()
+        iconPath = dirs.join(dirs.script_dir(), "icon.png")
+        splashPath = dirs.join(dirs.script_dir(), "splash.jpg")
+        aboutPath = dirs.join(dirs.script_dir(), "about.png")
+        // 上下内边距让开系统状态栏 / 底部手势条（未拿到安全区前先按 0 处理，onTick 会补查）
+        root = SDL3.createVBox({pad_x: 16, pad_y: 8, spacing: 8,
+                                padTop: insetTop + 4.0, padBottom: insetBottom + 8.0})
+        build_play()
+        build_lib()
+        build_lrc()
+        build_find()
+        build_settings()
+        build_sleep()
+        build_about()
+        build_queue()
+        show_page("play")
+        win.setRootAt(root, 0, 0)          // ★ 根布局必须挂到窗口，否则一片空白 ✓
+        emit_theme_state()                 // 同步状态栏深浅色给 Android 宿主
+
+        musicDir = dirs.join(dirs.script_dir(), "music")
+        mediaPathsFile = dirs.join(dirs.script_dir(), "media_paths.txt")
+        // 首装时随包资源里没有 music/ 目录 ⇒ 这里先建出来（下载/播种都要往里写）
+        if not dirs.exists(musicDir) { dirs.mkdir_p(musicDir) }
+        scan_music(autoplayOnStart)
+        // 每次启动跑一次自动清理（回收站 200MB/7 天 + 缓存临时文件）：
+        // 私有目录在真机上没有别的入口能看到/清掉，只能应用自己顺手做掉
+        storage_cleanup(true)
+        // 首次启动的"空曲库"由这里补几首真歌（后台线程，不挡界面）
+        maybe_start_seed()
+
+        // 启动页：整屏铺 splash.jpg（cover 裁切）约 0.8s，onTick 到点切回主页面
+        splashCanvas = SDL3.createCanvas({w: ww, h: wh, pad: 0, border: false, border_w: 0})
+        splashCanvas.set_bg_color(#EDF4D8FF)
+        splashCanvas.on_draw(func(Renderer r, float ox, float oy, float cw, float ch) {
+            if splashTex == null and splashPath != "" and files.exists(splashPath) {
+                splashTex = SDL3.loadImageTexture(r.handle, splashPath)
+            }
+            if splashTex != null {
+                var[float, float](iw, ih) = r.getTextureSize(splashTex)
+                if iw > 0.0 and ih > 0.0 {
+                    float s1 = cw / iw
+                    float s2 = ch / ih
+                    float sc = s1
+                    if s2 > sc { sc = s2 }
+                    float sw = cw / sc
+                    float sh = ch / sc
+                    float sx = (iw - sw) * 0.5
+                    float sy = (ih - sh) * 0.5
+                    r.drawTextureFromTo(splashTex, sx, sy, sw, sh, ox, oy, cw, ch)
+                }
+            }
+        })
+        win.setRootAt(splashCanvas, 0, 0)
+        win.addTimer(100, func() { onTick() })
+        win.run(
+            func(Event ev): bool { return handleEvent(ev) },
+            func(Renderer r) { }
+        )
+        q.close()
+        SDL3.ttfQuit()
+    }
+}
+
+main() {
+    QingMeng app = new QingMeng()
+    app.run()
+}

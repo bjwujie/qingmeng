@@ -1,0 +1,213 @@
+// netx.leno — 青檬的极简 HTTP 客户端（libcurl + FILE* 落盘，零 ffi.callback）
+//
+// 为什么不用 LenoWeb：它靠 ffi.callback 注册 libcurl 写回调；而 ffi.callback 生成的可执行
+// trampoline 在本机 Android 16（aarch64）上一被调用就 SIGSEGV（2026-12-27 实测：
+// qsort 回调同样崩，而裸 curl + fflush 到 FILE* 正常）。
+// libcurl 的默认写函数就是 fwrite，只要 CURLOPT_WRITEDATA 给一个 fopen 出来的 FILE*，
+// 整条请求/下载链路不需要任何回调；顺便大文件不经内存。
+//
+// 仅 Android 是主要战场；桌面路径留给本机调试（借 LenoWeb 随包的 libcurl-x64.dll）。
+
+import dirs
+import files
+import strings
+import times
+import threads
+import ffi
+import Web as web
+
+clib qm_libc {
+    Ptr[u8] fopen(str8 path, str8 mode)
+    i32     fclose(Ptr[u8] f)
+}
+
+// libcurl 函数拿不到 clib 声明（curl_easy_setopt 是变参），统一走 ffi.call_*
+func curl_lib_path(): string {
+    if _os() == "windows" {
+        string dev = "D:/LenoLang-main/LenoLang-main/build/leno_module/LenoWeb/lib/win/libcurl-x64.dll"
+        if files.exists(dev) { return dev }
+        return "libcurl-x64.dll"
+    }
+    return "libcurl.so"
+}
+
+func libc_name(): string {
+    if _os() == "windows" { return "msvcrt.dll" }
+    return "libc.so"
+}
+
+// 模块加载时（主线程、早于任何 threads.start）做一次 curl_global_init
+func _boot_curl(): int {
+    try {
+        var cl = ffi.load(curl_lib_path())
+        return ffi.call_int(cl, "curl_global_init", 3)
+    } catch e {
+        return -1
+    }
+}
+
+int _g_ready = _boot_curl()
+
+// Android 上 libcurl 没有默认 CA 路径，系统 CA 又是 Java KeyStore 里的散装 PEM：
+// 把 /system/etc/security/cacerts/* 拼成一个 bundle 落到临时目录（照 LenoWeb 的做法）
+func ca_bundle(): string {
+    if _os() != "android" { return "" }
+    string outPath = dirs.join(_tmpdir(), "qm_ca_bundle.pem")
+    if files.exists(outPath) {
+        int sz = -1
+        try { sz = files.size(outPath) } catch e { sz = -1 }
+        if sz > 1024 { return outPath }
+    }
+    string buf = ""
+    int cnt = 0
+    var names = dirs.listdir("/system/etc/security/cacerts")
+    for names to n {
+        string p = dirs.join("/system/etc/security/cacerts", _str(n))
+        string t = ""
+        try { t = files.read(p) } catch e { t = "" }
+        if t != "" {
+            buf = buf + t + "\n"
+            cnt = cnt + 1
+        }
+    }
+    if cnt == 0 { return "" }
+    try {
+        files.write(outPath, buf)
+    } catch e {
+        return ""
+    }
+    return outPath
+}
+
+// 通用请求：GET 到 savePath。成功返回文件字节数，失败 -1。
+func request(string url, string savePath, string ua, string referer, int timeoutMs): int {
+    if url == "" { return -1 }
+    var cl = ffi.load(curl_lib_path())
+    qm_libc c = ffi.load(libc_name())
+    Ptr h = ffi.call_ptr(cl, "curl_easy_init")
+    if h == null { return -1 }
+    Ptr fp = c.fopen(savePath, "wb")
+    if fp == null {
+        print("[netx] fopen fail: " + savePath)
+        ffi.call_void(cl, "curl_easy_cleanup", h)
+        return -1
+    }
+    // CURLOPT_*（libcurl 8.x curl.h）
+    ffi.call_int(cl, "curl_easy_setopt", h, 10002, url)        // URL
+    ffi.call_int(cl, "curl_easy_setopt", h, 10001, fp)         // WRITEDATA = FILE*
+    ffi.call_int(cl, "curl_easy_setopt", h, 52, 1)             // FOLLOWLOCATION
+    ffi.call_int(cl, "curl_easy_setopt", h, 68, 5)             // MAXREDIRS
+    ffi.call_int(cl, "curl_easy_setopt", h, 43, 1)             // NOPROGRESS
+    ffi.call_int(cl, "curl_easy_setopt", h, 99, 1)             // NOSIGNAL
+    ffi.call_int(cl, "curl_easy_setopt", h, 155, timeoutMs)    // TIMEOUT_MS
+    ffi.call_int(cl, "curl_easy_setopt", h, 156, 10000)        // CONNECTTIMEOUT_MS
+    if ua != "" { ffi.call_int(cl, "curl_easy_setopt", h, 10018, ua) }        // USERAGENT
+    if referer != "" { ffi.call_int(cl, "curl_easy_setopt", h, 10016, referer) } // REFERER
+
+    // CA：Android 上 libcurl 没有默认 CA 路径，只能把系统证书拼成 bundle 喂进去。
+    //   ★ 拼不出来时**直接失败**，不再关掉校验兜底（2026-12-31）：
+    //     关校验 = 谁都能在中间替换响应，而这里下的正是 mp3 ——
+    //     被换掉就是"能放、但是另一首歌"，比明确报错更难发现 ⇒ 不留这条降级路径。
+    string ca = ca_bundle()
+    if _os() == "android" {
+        if ca == "" {
+            c.fclose(fp)
+            ffi.call_void(cl, "curl_easy_cleanup", h)
+            print("[netx] CA bundle 不可用，放弃请求（不做无校验降级）")
+            return -1
+        }
+        ffi.call_int(cl, "curl_easy_setopt", h, 10065, ca)     // CAINFO
+        ffi.call_int(cl, "curl_easy_setopt", h, 64, 1)         // SSL_VERIFYPEER
+        ffi.call_int(cl, "curl_easy_setopt", h, 81, 2)         // SSL_VERIFYHOST
+    }
+
+    int rc = ffi.call_int(cl, "curl_easy_perform", h)
+    c.fclose(fp)
+    ffi.call_void(cl, "curl_easy_cleanup", h)
+    if rc != 0 {
+        print("[netx] curl rc=" + _str(rc) + " url=" + url)
+        return -1
+    }
+    int sz = -1
+    try { sz = files.size(savePath) } catch e { sz = -1 }
+    if sz <= 0 {
+        print("[netx] empty body rc=" + _str(rc) + " sz=" + _str(sz) + " url=" + url)
+        return -1
+    }
+    return sz
+}
+
+// GET 文本响应（UTF-8 JSON 等）；失败返回空串
+export func get_text(string url, string ua, string referer): string {
+    if _os() == "windows" {
+        // 桌面调试仍走 LenoWeb：Windows 上 ffi.callback 正常，
+        // 而 FILE* 方案会因 msvcrt/UCRT 两套 CRT 对不上而崩（2026-12-27 实测）
+        var c = web.createClient()
+        c.setUserAgent(ua)
+        if referer != "" { c.addHeaders(["Referer: " + referer]) }
+        c.setTimeout(20000)
+        c.setConnectTimeout(8000)
+        var r = c.get(url)
+        c.close()
+        if not r.ok() { return "" }
+        return r.body
+    }
+    string tmp = dirs.join(_tmpdir(), "qmnet_" + _str(_int(times.ms())) + "_" + _str(threads.current_id()) + ".txt")
+    int n = request(url, tmp, ua, referer, 20000)
+    if n <= 0 { return "" }
+    string body = ""
+    try { body = files.read(tmp) } catch e { body = "" }
+    try { files.delete(tmp) } catch e { tmp = tmp }
+    return body
+}
+
+// 下载到指定文件（超时放宽到 3 分钟）；成功返回字节数，失败 -1
+export func download(string url, string savePath, string ua): int {
+    if _os() == "windows" {
+        var c = web.createClient()
+        c.setUserAgent(ua)
+        c.setTimeout(180000)
+        c.setConnectTimeout(10000)
+        var r = c.get(url)
+        c.close()
+        if not r.ok() { return -1 }
+        string raw = r.rawBody()
+        files.write(savePath, raw)
+        return raw.byte_len()
+    }
+    return request(url, savePath, ua, "", 180000)
+}
+
+// URL 百分号编码（UTF-8 字节逐个转 %XX；空格转 %20，够给查询串用）
+export func url_encode(string s): string {
+    string hexd = "0123456789ABCDEF"
+    string out = ""
+    int n = s.len()
+    int i = 0
+    while i < n {
+        string ch = strings.slice(s, i, i)
+        int bl = ch.byte_len()
+        bool keep = false
+        if bl == 1 {
+            int b = ch.byte(0)
+            if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+                or b == 45 or b == 95 or b == 46 or b == 126 {
+                keep = true
+            }
+        }
+        if keep {
+            out = out + ch
+        } else {
+            int k = 0
+            while k < bl {
+                int bv = ch.byte(k)
+                int hi = bv / 16
+                int lo = bv - hi * 16
+                out = out + "%" + strings.slice(hexd, hi, hi) + strings.slice(hexd, lo, lo)
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    return out
+}

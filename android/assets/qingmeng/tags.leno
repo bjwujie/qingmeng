@@ -1,0 +1,202 @@
+// tags.leno — 从音频文件里读**内嵌标签**（标题 / 歌手 / 专辑）
+//
+// 只做「读」：MP3 走 ID3v2（TIT2 / TPE1 / TALB），FLAC 走 VORBIS_COMMENT（TITLE / ARTIST / ALBUM）。
+// 读到的任何一项为空 ⇒ 上层退回「歌名 - 歌手」文件名拆法（见 player.leno 的 split_title / split_artist ✓）
+//   ⚠ 一律用 byte_len / byte_slice 按**字节**走（文字编码是文件里写死的，不能按码点切 ✗）
+//   ⚠ 文本编码：ID3 有 0=Latin-1、1=UTF-16(带 BOM)、2=UTF-16BE、3=UTF-8 四种，统一解成 UTF-8 字符串
+//   ⚠ 帧长：ID3v2.3 是**大端 4 字节**，v2.4 才是 synchsafe（每字节 7 位）—— 两套都要认 ✓
+//   ⚠ 只读文件头附近（ID3 标签总长 / FLAC 元数据块长），不会把整首歌读进内存 ✓
+
+import dirs
+import files
+import strings
+
+export struct TagInfo {
+    string title = ""
+    string artist = ""
+    string album = ""
+}
+
+func byte_at(string s, int i): int {
+    if i < 0 or i >= s.byte_len() { return 0 }
+    var b = s.byte(i)
+    if b is int { return b }
+    return 0
+}
+
+func be32(string s, int i): int {
+    return byte_at(s, i) * 16777216 + byte_at(s, i + 1) * 65536
+         + byte_at(s, i + 2) * 256 + byte_at(s, i + 3)
+}
+
+// 小端 4 字节（FLAC 的 VORBIS_COMMENT 用它记长度 ✓）
+func le32(string s, int i): int {
+    return byte_at(s, i) + byte_at(s, i + 1) * 256
+         + byte_at(s, i + 2) * 65536 + byte_at(s, i + 3) * 16777216
+}
+
+func synchsafe(string s, int i): int {
+    return byte_at(s, i) * 2097152 + byte_at(s, i + 1) * 16384
+         + byte_at(s, i + 2) * 128 + byte_at(s, i + 3)
+}
+
+// 一个字节的 Latin-1 ⇒ 该值的码点（0x00-0xFF 与 Unicode 前 256 位一一对应 ✓）
+func latin1(int b): string {
+    return strings.from_codepoint(b)
+}
+
+// ID3 文本帧正文 ⇒ 字符串（enc 是正文第 0 字节；raw 已剥掉那 1 字节）
+//   · 0 Latin-1 / 3 UTF-8：逐字节走到 0 为止
+//   · 1 UTF-16（看 BOM 定端序）/ 2 UTF-16BE：每两个字节一个码点，走到 0 为止
+func dec_text(string raw, int enc): string {
+    string out = ""
+    int n = raw.byte_len()
+    if enc == 0 {
+        int i = 0
+        while i < n {
+            int b = byte_at(raw, i)
+            if b == 0 { break }
+            out = out + latin1(b)
+            i = i + 1
+        }
+    } else if enc == 3 {
+        int i = 0
+        while i < n {
+            if byte_at(raw, i) == 0 { break }
+            out = out + raw.byte_slice(i, i)
+            i = i + 1
+        }
+    } else {
+        int i = 0
+        bool little = false
+        if enc == 1 {
+            int b0 = byte_at(raw, 0)
+            int b1 = byte_at(raw, 1)
+            if b0 == 255 and b1 == 254 { little = true; i = 2 }
+            else if b0 == 254 and b1 == 255 { i = 2 }
+        }
+        while i + 1 < n {
+            int lo = byte_at(raw, i)
+            int hi = byte_at(raw, i + 1)
+            int cp = lo * 256 + hi
+            if little { cp = hi * 256 + lo }
+            if cp == 0 { break }
+            if cp >= 55296 and cp <= 57343 {
+                i = i + 2                       // 代理对（emoji 等）：跳过，别喂非法码点
+            } else {
+                out = out + strings.from_codepoint(cp)
+                i = i + 2
+            }
+        }
+    }
+    return out.trim()
+}
+
+// MP3：ID3v2 标签头 10 字节 + 一串 10 字节帧头（id4 + size4 + flags2）
+func read_id3(string path, TagInfo out) {
+    try {
+        File f = files.open(path, "rb")
+        string h = f.read(10)
+        if h.byte_len() < 10 or h.byte_slice(0, 2) != "ID3" {
+            f.close()
+            return
+        }
+        int ver = byte_at(h, 3)
+        int size = synchsafe(h, 6)
+        if size <= 0 or size > 4194304 {
+            f.close()
+            return
+        }
+        string body = f.read(size)
+        f.close()
+        int pos = 0
+        int guard = 0
+        while guard < 256 {
+            guard = guard + 1
+            if pos + 10 > body.byte_len() { break }
+            if byte_at(body, pos) == 0 { break }            // 到 padding 了
+            string id = body.byte_slice(pos, pos + 3)
+            int fsize = 0
+            if ver == 4 { fsize = synchsafe(body, pos + 4) } else { fsize = be32(body, pos + 4) }
+            if fsize <= 0 or pos + 10 + fsize > body.byte_len() { break }
+            if id == "TIT2" or id == "TPE1" or id == "TALB" {
+                string content = body.byte_slice(pos + 10, pos + 10 + fsize - 1)
+                if content.byte_len() >= 2 {
+                    int enc = byte_at(content, 0)
+                    string txt = dec_text(content.byte_slice(1, content.byte_len() - 1), enc)
+                    if id == "TIT2" and out.title == "" { out.title = txt }
+                    if id == "TPE1" and out.artist == "" { out.artist = txt }
+                    if id == "TALB" and out.album == "" { out.album = txt }
+                }
+            }
+            pos = pos + 10 + fsize
+        }
+    } catch e { return }
+}
+
+// FLAC：fLaC + 元数据块（4 字节头：last/type + 3 字节长）；type 4 = VORBIS_COMMENT
+func read_flac(string path, TagInfo out) {
+    try {
+        File f = files.open(path, "rb")
+        string h = f.read(4)
+        if h.byte_len() < 4 or h.byte_slice(0, 3) != "fLaC" {
+            f.close()
+            return
+        }
+        bool last = false
+        int guard = 0
+        while not last and guard < 64 {
+            guard = guard + 1
+            string bh = f.read(4)
+            if bh.byte_len() < 4 { break }
+            int b0 = byte_at(bh, 0)
+            last = b0 >= 128
+            int typ = b0 - 128
+            if typ < 0 { typ = b0 }
+            int blen = byte_at(bh, 1) * 65536 + byte_at(bh, 2) * 256 + byte_at(bh, 3)
+            if blen < 0 or blen > 33554432 { break }
+            string body = f.read(blen)
+            if body.byte_len() < blen { break }
+            if typ == 4 {
+                int p = 0
+                int vlen = le32(body, p)                 // 先跳过 vendor 串
+                p = p + 4 + vlen
+                if p + 4 > body.byte_len() { break }
+                int cnt = le32(body, p)
+                p = p + 4
+                int k = 0
+                while k < cnt and p + 4 <= body.byte_len() {
+                    int clen = le32(body, p)
+                    p = p + 4
+                    if clen < 0 or p + clen > body.byte_len() { break }
+                    string kv = body.byte_slice(p, p + clen - 1)
+                    p = p + clen
+                    int eq = kv.find("=")
+                    if eq > 0 {
+                        string key = kv.slice(0, eq - 1)
+                        string val = kv.slice(eq + 1, kv.len() - 1).trim()
+                        if key == "TITLE" and out.title == "" { out.title = val }
+                        if key == "ARTIST" and out.artist == "" { out.artist = val }
+                        if key == "ALBUM" and out.album == "" { out.album = val }
+                    }
+                    k = k + 1
+                }
+                break
+            }
+        }
+        f.close()
+    } catch e { return }
+}
+
+// 对外入口：读一首歌的内嵌标签（读不到/格式不支持 ⇒ 三个字段都是 "" ✓ 上层自动退回文件名拆法）
+export func read_tags(string path): TagInfo {
+    TagInfo t = new TagInfo()
+    t.title = ""
+    t.artist = ""
+    t.album = ""
+    if path == "" { return t }
+    string ext = dirs.extname(path).to_lower()
+    if ext == ".mp3" { read_id3(path, t) }
+    if ext == ".flac" { read_flac(path, t) }
+    return t
+}

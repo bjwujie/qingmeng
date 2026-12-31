@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.wujie.qingmeng"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="35" />
+
+    <!-- 第二阶段「找歌」接入音源时需要；第一阶段纯本地播放不联网也不会发起请求 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 读系统媒体库里的音频（Android 13+ 用 READ_MEDIA_AUDIO，旧系统用 READ_EXTERNAL_STORAGE） -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 前台播放服务：音源在后台继续出声，通知栏常驻（mediaPlayback 类型） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+
+    <uses-feature android:glEsVersion="0x00020000" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <application
+        android:label="青檬"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:usesCleartextTraffic="true"
+        android:hasCode="true"
+        android:enableOnBackInvokedCallback="false"
+        android:theme="@style/Theme.QingMeng">
+
+        <!-- 启动即进 SDL 播放主页，无独立 SplashActivity：
+             纯色 windowBackground 遮住 .so 加载与资源展开的那一两秒即可 -->
+        <activity
+            android:name=".SdlActivity"
+            android:exported="true"
+            android:label="青檬"
+            android:alwaysRetainTaskState="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="portrait"
+            android:preferMinimalPostProcessing="true"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 前台播放服务：播放时 startForeground ⇒ 通知常驻不可划掉，后台不被杀 -->
+        <service
+            android:name=".QmPlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <!-- 通知栏媒体按钮：只把按键转成 SDL 事件，不直接操作播放器 -->
+        <receiver
+            android:name=".QmMediaReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.wujie.qingmeng.MEDIA_TOGGLE" />
+                <action android:name="com.wujie.qingmeng.MEDIA_PLAY" />
+                <action android:name="com.wujie.qingmeng.MEDIA_PAUSE" />
+                <action android:name="com.wujie.qingmeng.MEDIA_NEXT" />
+                <action android:name="com.wujie.qingmeng.MEDIA_PREV" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

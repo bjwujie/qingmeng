@@ -1,0 +1,250 @@
+// lyr.leno — 歌词补充来源（QQ 音乐公开接口）
+//
+// 酷我官方 h5 歌词接口已下线（2026-12 实测 m.kuwo.cn/newh5/singles/songinfoandlrc 恒返回 301），
+// 音频仍走酷我下载，歌词按「歌名 歌手」去 QQ 音乐匹配 songmid 再取 LRC，落成同名 .lrc。
+// 两个接口都是多年稳定的公开 JSON 接口，无需 cookie/签名：
+//   搜歌  https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=<kw>&format=json&p=1&n=3
+//   歌词  https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=<mid>&format=json&nobase64=1
+// 需带 Referer: https://y.qq.com/（不带会 403）。
+
+import strings
+import files
+import "./netx.leno" as netx
+
+const string UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+func qq_get(string url): string {
+    return netx.get_text(url, UA, "https://y.qq.com/")
+}
+
+// 取 JSON 里 "key":"..." 的原始串（保留转义，调用方再解码）
+func json_str_field(string body, string key): string {
+    string needle = "\"" + key + "\":\""
+    int i = strings.find(body, needle, 0, true)
+    if i < 0 { return "" }
+    int p = i + needle.len()
+    int n = body.len()
+    string out = ""
+    while p < n {
+        string ch = strings.slice(body, p, p)
+        if ch == "\\" {
+            out = out + ch
+            p = p + 1
+            if p < n { out = out + strings.slice(body, p, p) }
+            p = p + 1
+        } else if ch == "\"" {
+            break
+        } else {
+            out = out + ch
+            p = p + 1
+        }
+    }
+    return out
+}
+
+func hex_val(string ch): int {
+    int c = ch.byte(0)
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    return -1
+}
+
+// JSON 字符串反转义（\n \r \t \" \\ \/ \uXXXX）
+func json_unescape(string s): string {
+    string out = ""
+    int n = s.len()
+    int i = 0
+    while i < n {
+        string ch = strings.slice(s, i, i)
+        if ch == "\\" {
+            i = i + 1
+            if i >= n { break }
+            string e = strings.slice(s, i, i)
+            if e == "n" { out = out + "\n"; i = i + 1 }
+            else if e == "r" { i = i + 1 }
+            else if e == "t" { out = out + "\t"; i = i + 1 }
+            else if e == "u" and i + 4 < n {
+                int cp = 0
+                int k = 1
+                while k <= 4 {
+                    int v = hex_val(strings.slice(s, i + k, i + k))
+                    if v < 0 { cp = -1; k = 5 }
+                    else { cp = cp * 16 + v; k = k + 1 }
+                }
+                if cp >= 0 { out = out + strings.char(cp) }
+                i = i + 5
+            }
+            else { out = out + e; i = i + 1 }
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// 搜歌名拿 songmid（多个用 \n 分隔，供逐个试歌词）
+export func search_mids(string keyword, int maxCount = 3): Array[string] {
+    Array[string] mids = []
+    string body = qq_get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w="
+        + netx.url_encode(keyword) + "&format=json&p=1&n=" + _str(maxCount))
+    if body == "" { return mids }
+    string needle = "\"songmid\":\""
+    int pos = 0
+    int n = body.len()
+    while mids.len() < maxCount {
+        int i = strings.find(body, needle, pos, true)
+        if i < 0 { break }
+        int p = i + needle.len()
+        int j = strings.find(body, "\"", p, true)
+        if j < 0 { break }
+        string mid = strings.slice(body, p, j - 1)
+        if mid != "" { mids.add(mid) }
+        pos = j + 1
+        if pos >= n { break }
+    }
+    return mids
+}
+
+// 按 songmid 取 LRC 文本；失败返回空串
+export func lyric_of_mid(string mid): string {
+    if mid == "" { return "" }
+    string body = qq_get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid="
+        + mid + "&format=json&nobase64=1")
+    if body == "" { return "" }
+    string raw = json_str_field(body, "lyric")
+    if raw == "" { return "" }
+    string lrc = json_unescape(raw)
+    if not strings.has(lrc, "[") { return "" }
+    return lrc
+}
+
+// 去掉歌名里的括号后缀（"(DJ 阿若版)" "（完整版|xxx）" 等）——
+// 酷我搜索常把版本写进歌名，原样拿去 QQ 搜会 0 结果；去掉后按原版歌名匹配歌词
+func strip_brackets(string s): string {
+    string out = ""
+    int depth = 0
+    int n = s.len()
+    int i = 0
+    while i < n {
+        string ch = strings.slice(s, i, i)
+        if ch == "(" or ch == "（" or ch == "[" or ch == "【" {
+            depth = depth + 1
+        } else if ch == ")" or ch == "）" or ch == "]" or ch == "】" {
+            if depth > 0 { depth = depth - 1 }
+        } else if depth == 0 {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    while strings.has(out, "  ") { out = strings.replace(out, "  ", " ") }
+    return strings.trim(out)
+}
+
+func try_keyword(string keyword): string {
+    Array[string] mids = search_mids(keyword, 3)
+    for mids to m {
+        string lrc = lyric_of_mid(m)
+        if lrc != "" { return lrc }
+    }
+    return ""
+}
+
+// 按「歌名 歌手」取歌词：先原串搜，搜不到再去掉括号后缀重试
+export func fetch_lrc(string keyword): string {
+    string lrc = try_keyword(keyword)
+    if lrc != "" { return lrc }
+    string k2 = strip_brackets(keyword)
+    if k2 != "" and k2 != keyword {
+        return try_keyword(k2)
+    }
+    return ""
+}
+
+// 与音频同名的 .lrc 路径
+export func lrc_path_for(string audio_path): string {
+    int n = audio_path.len()
+    if n > 4 {
+        string ext = strings.to_lower(strings.slice(audio_path, n - 4, n - 1))
+        if ext == ".mp3" or ext == ".flac" {
+            return strings.slice(audio_path, 0, n - 5) + ".lrc"
+        }
+    }
+    return audio_path + ".lrc"
+}
+
+// 取歌词并落盘到音频同名 .lrc；成功返回写入字节数，失败/没有歌词返回 -1
+export func save_lrc_for(string audio_path, string keyword): int {
+    string lrc = fetch_lrc(keyword)
+    if lrc == "" { return -1 }
+    string p = lrc_path_for(audio_path)
+    try {
+        files.write(p, lrc)
+    } catch e {
+        return -1
+    }
+    return lrc.byte_len()
+}
+
+// 搜专辑封面 mid：取 QQ 搜索里第一条非空 albummid
+func search_albummid(string keyword): string {
+    string body = qq_get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w="
+        + netx.url_encode(keyword) + "&format=json&p=1&n=3")
+    if body == "" { return "" }
+    string needle = "\"albummid\":\""
+    int pos = 0
+    int n = body.len()
+    int tries = 0
+    while tries < 6 {
+        tries = tries + 1
+        int i = strings.find(body, needle, pos, true)
+        if i < 0 { break }
+        int p = i + needle.len()
+        int j = strings.find(body, "\"", p, true)
+        if j < 0 { break }
+        string mid = strings.slice(body, p, j - 1)
+        if mid != "" { return mid }
+        pos = j + 1
+        if pos >= n { break }
+    }
+    return ""
+}
+
+// 按「歌名 歌手」找专辑封面图 URL（QQ 音乐 300x300）；找不到返回 ""
+export func cover_url_for(string keyword): string {
+    if strings.trim(keyword) == "" { return "" }
+    string mid = search_albummid(keyword)
+    if mid == "" {
+        string k2 = strip_brackets(keyword)
+        if k2 != "" and k2 != keyword { mid = search_albummid(k2) }
+    }
+    if mid == "" { return "" }
+    return "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + mid + ".jpg"
+}
+
+// 与音频同名的封面图路径（.jpg，放在音频旁边，cover.leno 的 cover_of 会优先认它）
+export func cover_path_for(string audio_path): string {
+    int n = audio_path.len()
+    if n > 4 {
+        string ext = strings.to_lower(strings.slice(audio_path, n - 4, n - 1))
+        if ext == ".mp3" or ext == ".flac" {
+            return strings.slice(audio_path, 0, n - 5) + ".jpg"
+        }
+    }
+    return audio_path + ".jpg"
+}
+
+// 下载专辑封面到音频同名 .jpg；成功返回字节数，失败/无封面返回 -1
+export func save_cover_for(string audio_path, string keyword): int {
+    string url = cover_url_for(keyword)
+    if url == "" { return -1 }
+    string p = cover_path_for(audio_path)
+    int n = -1
+    try { n = netx.download(url, p, UA) } catch e { n = -1 }
+    if n < 1000 {
+        try { files.delete(p) } catch e { n = n }
+        return -1
+    }
+    return n
+}
